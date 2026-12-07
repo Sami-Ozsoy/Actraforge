@@ -1,6 +1,7 @@
 # Invariants
 
-Status: draft, revision 1 (2026-11-25, week 1). Derived from `Actraforge_ROADMAP.md` §2
+Status: draft, revision 2 (2026-12-07, week 1; revision 1 2026-11-25). Revision 2 aligns INV-07
+and INV-11 with ADR 0005 and ADR 0003. Derived from `Actraforge_ROADMAP.md` §2
 (architecture), §3 (core guarantees) and §11 (critical release blockers). Any violation of a
 **core** invariant is a release blocker. A passing test suite shows the absence of known
 counterexamples, not universal correctness.
@@ -79,10 +80,14 @@ Lab signal: requests per attempt > 1. Status: planned.
 **INV-07 — One executing workflow per action, ever.**
 Workflow ID derives deterministically from tenant and action ID. At most one workflow execution
 per action dispatches writes — including after dispatcher crash, duplicate start and Temporal
-retention expiry. Ambiguity about whether a start happened fails closed (no new start without
-operator review).
-Source §2, §5 week 8. Layer runtime. Enforced by outbox state machine + PostgreSQL action record
-(ADR source of truth). Checked by planned (week 8). Lab signal: duplicate effects. Status: planned.
+retention expiry, workflow reset and continue-as-new. A run may dispatch only while it holds the
+action's claim token in PostgreSQL, and lifecycle states never move backward. Ambiguity about
+whether a run may have executed fails closed: an action recorded as running without an open run
+goes to operator review, with no new start. A start request with no claimed run may be retried,
+because any new run must still win the claim before it can act. (Revision 2; revision 1 required
+operator review for every ambiguous start.)
+Source §2, §5 week 8. Layer runtime. Enforced by the lifecycle state machine, run claim and
+pre-dispatch transaction in PostgreSQL ([ADR 0005](../adr/0005-source-of-truth.md)). Checked by planned (week 8). Lab signal: duplicate effects. Status: planned.
 
 ### Admission
 
@@ -110,9 +115,11 @@ Source §3, §5 week 10. Layer core (binding check) + runtime. Checked by planne
 Status: planned.
 
 **INV-11 — No self-approval.**
-The approving principal is not part of the requesting delegation chain, and approvals are accepted
-only through the management interface, never through agent-facing interfaces (SDK, REST agent API,
-MCP).
+The approver is a direct principal (no `acting_for`) whose subject differs from the subject of
+every link of the requesting delegation chain, so the same person cannot approve through another
+account, and approvals are accepted only through the management interface, never through
+agent-facing interfaces (SDK, REST agent API, MCP). See
+[ADR 0003](../adr/0003-principal-and-tenant-model.md).
 Source §5 weeks 10, 21. Layer runtime. Checked by planned (weeks 10, 21). Status: planned.
 
 **INV-12 — Advisory facts never grant access or prove outcomes.**
