@@ -123,7 +123,7 @@ Inside: the runtime, its workers, trusted target adapters and the action author'
 agents, agent-side integrations (for example framework middleware), advisory facts and writers that
 bypass Actraforge. Target credentials exist only on the worker side. An integration that runs in
 the agent process is a convenience, not a boundary: an agent that removes it must still be unable
-to write to the target. Full analysis: `THREAT_MODEL.md` (to be written).
+to write to the target. Full analysis: [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 ## 9. v0.1 acceptance
 
