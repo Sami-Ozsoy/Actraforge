@@ -1,7 +1,9 @@
 # Invariants
 
-Status: draft, revision 2 (2026-12-07, week 1; revision 1 2026-11-25). Revision 2 aligns INV-07
-and INV-11 with ADR 0005 and ADR 0003. Derived from `Actraforge_ROADMAP.md` §2
+Status: draft, revision 3 (2026-12-08, week 2; revision 2 2026-12-07, revision 1 2026-11-25).
+Revision 2 aligns INV-07 and INV-11 with ADR 0005 and ADR 0003. Revision 3 maps the invariants to
+the week 2 contract tests and gives the intent, delivery and attribution invariants the same
+fields as the core ones. Derived from `Actraforge_ROADMAP.md` §2
 (architecture), §3 (core guarantees) and §11 (critical release blockers). Any violation of a
 **core** invariant is a release blocker. A passing test suite shows the absence of known
 counterexamples, not universal correctness.
@@ -31,30 +33,46 @@ in `EVIDENCE_MODEL.md` (week 2) and `THREAT_MODEL.md`.
 ### Outcome and evidence
 
 **INV-01 — No false verification.**
-An action is `VERIFIED` only on trusted, fresh, correlated evidence that the goal holds. Unknown,
-disputed, advisory or acknowledgement-only evidence never yields `VERIFIED`.
-Source §3, §11 ("false VERIFIED"). Layer core. Enforced by evidence evaluation (week 3, 13).
-Checked by planned (weeks 3, 13). Lab signal: false success. Status: planned.
+An action is `VERIFIED` only on trusted, correlated evidence that the goal holds, fresh for a state
+goal (EVIDENCE_MODEL §6.3, §7.2). Unknown, disputed, advisory or acknowledgement-only evidence never
+yields `VERIFIED`.
+Source §3, §11 ("false VERIFIED"). Layer core. Enforced by the resolution derivation
+(`actraforge.domain.outcome`, OUTCOME_SEMANTICS §5.3) and the evidence record rules
+(`actraforge.domain.evidence`); evidence evaluation planned (weeks 3, 13). Checked by
+`tests/unit/test_outcome_contract.py` (resolution `VERIFIED` only with verification `VERIFIED`, a
+dispatched write and no unresolved attempt, over all 21,168 valid action combinations) and
+`tests/unit/test_evidence_contract.py` (an advisory record is never `TRUSTED`); evaluation tests
+planned (weeks 3, 13). Lab signal: false success. Status: partial.
 
 **INV-02 — Goal, attribution and attestation are separate facts.**
 Goal satisfaction, attribution (our execution caused it) and operator attestation/risk acceptance
 are recorded as distinct fields. `ALREADY_SATISFIED` (goal held before our dispatch) is never
 reported as our execution, and operator attestation is never converted into machine verification.
-Source §3. Layer core. Enforced by types (week 2). Checked by planned (weeks 2, 13, 16).
-Lab signal: false attribution. Status: planned.
+Source §3. Layer core. Enforced by separate axes in `ActionAxes` and by `derive_attribution`
+(OUTCOME_SEMANTICS §4.3, §4.4). Checked by `tests/unit/test_outcome_contract.py`: attribution is
+derived for every verification × history pair, `ALREADY_SATISFIED` gives `NOT_OURS`, and an
+attestation leaves verification, attribution and history unchanged and only closes a non-terminal
+action; evidence and attribution tests planned (weeks 13, 16). Lab signal: false attribution.
+Status: partial.
 
 **INV-03 — Append-only history; contradictions become disputes.**
 Attempt history, assessments and audit records are append-only. Evidence contradicting a terminal
 assessment creates a `DISPUTED` assessment; it never silently overwrites the earlier one.
 Source §3. Layer core + runtime (DB). Enforced by pure transitions (week 3) and append-only tables
-(week 7). Checked by planned (weeks 3, 7, 13). Status: planned.
+(week 7). Checked by planned (weeks 3, 7, 13); the derivation of `DISPUTED` from a conflicting
+attempt (OUTCOME_SEMANTICS §5.3) is already checked by `tests/unit/test_outcome_contract.py`.
+Status: planned.
 
 **INV-04 — A timeout is not proof of non-execution.**
 Timeout, lost response, connection reset or crash after the dispatch intent is durably recorded
 yields `UNKNOWN`, never `NOT_DISPATCHED` or `CONFIRMED_NOT_APPLIED`. Only the evidence kinds in
 `RECOVERY_DECISION_TABLE.md` §3 establish `CONFIRMED_NOT_APPLIED`.
 Source §3. Layer core + runtime. Enforced by recovery contract and dispatch guard (week 11).
-Checked by `tests/unit/test_recovery_decision_table.py` (core); crash injection planned (week 11).
+Checked by `tests/unit/test_recovery_decision_table.py` (core) and
+`tests/unit/test_outcome_contract.py` (A-1 … A-4 over all 128 delivery × outcome × basis
+combinations: `CONFIRMED_NOT_APPLIED` only on trusted evidence with delivery `REJECTED`,
+`CANCELLED` or `EXPIRED`; an `UNKNOWN` attempt is never `NOT_SENT`); crash injection planned
+(week 11).
 Lab signal: unsafe retries. Status: partial.
 
 ### Retry and dispatch
@@ -92,11 +110,13 @@ pre-dispatch transaction in PostgreSQL ([ADR 0005](../adr/0005-source-of-truth.m
 ### Admission
 
 **INV-08 — Same key, same action.**
-Within a tenant, a request key maps to at most one action. The same key with a different canonical
-payload hash is a deterministic conflict. Admission, idempotency record and outbox entry commit in
+Within one request-key scope (tenant, requesting principal including its `acting_for` chain, key;
+ACTION_CONTRACT §6.3), a request key maps to at most one action. The same key with a different
+`request_hash` is a deterministic conflict. Admission, idempotency record and outbox entry commit in
 one transaction; concurrent duplicates resolve to the same action or the same conflict.
-Source §2, §5 week 7. Layer runtime (DB constraints). Checked by planned (week 7).
-Status: planned.
+Source §2, §5 week 7. Layer runtime (DB constraints). Checked by planned (week 7). The
+deterministic `request_hash` it compares is checked by `tests/unit/test_action_contract.py`
+(SV-3, key order, duplicate keys, tenant scope). Status: planned.
 
 ### Authorization and approval
 
@@ -111,8 +131,9 @@ Source §3, §11 ("unauthorized managed dispatch"). Layer runtime. Checked by pl
 An approval permits dispatch only if its digest equals the canonical immutable action scope hash,
 the action definition/implementation and policy versions match, and it is unexpired and unrevoked
 at dispatch time.
-Source §3, §5 week 10. Layer core (binding check) + runtime. Checked by planned (week 10).
-Status: planned.
+Source §3, §5 week 10. Layer core (binding check) + runtime. Checked by planned (week 10). The
+definition and profile hashes it binds are checked by `tests/unit/test_action_contract.py`
+(SV-1, SV-2). Status: planned.
 
 **INV-11 — No self-approval.**
 The approver is a direct principal (no `acting_for`) whose subject differs from the subject of
@@ -125,7 +146,12 @@ Source §5 weeks 10, 21. Layer runtime. Checked by planned (weeks 10, 21). Statu
 **INV-12 — Advisory facts never grant access or prove outcomes.**
 Facts from untrusted sources (agent claims, request metadata, payload fields, embeddings) can at
 most block or request review; they never authorize, attribute, merge intents or verify.
-Source §2, §3. Layer core + runtime. Checked by planned (weeks 10, 13, 14, 16). Status: planned.
+Source §2, §3. Layer core + runtime. Enforced in the core by the evidence record rules
+(EVIDENCE_MODEL §3: trust follows the channel, and an advisory record carries its reasons).
+Checked by `tests/unit/test_evidence_contract.py` (all 11,200 kind × channel × assertion × trust ×
+reasons × correlation shapes; no agent-interface or other-channel record is `TRUSTED`); the use of
+advisory facts in authorization, attribution, intent linking and verification is planned (weeks
+10, 13, 14, 16). Status: partial.
 
 **INV-13 — Target credentials never reach agents.**
 Target credentials exist only in worker processes; no agent-facing response, error, log, trace or
@@ -138,7 +164,11 @@ Source §2, §11. Layer runtime. Checked by planned (weeks 6, 23 security tests)
 No read, write, list, conflict response, error message or timing-independent signal reveals or
 affects another tenant's actions, intents, resources, approvals or evidence.
 Source §3, §11 ("broken resource isolation"). Layer runtime (repository + RLS, ADR week 6).
-Checked by planned (weeks 7, 15 cross-tenant tests). Status: planned.
+Checked by planned (weeks 7, 15 cross-tenant tests). Core scoping rules are already checked:
+resource keys and request hashes reject a key of another tenant (AC-34,
+`tests/unit/test_action_contract.py`), delegation stays inside one tenant (ADR 0003,
+`tests/unit/test_canonical_contract.py`), and tenant-bound evidence links only inside its own
+tenant (C-11, C-12, `tests/unit/test_evidence_contract.py`). Status: planned.
 
 ### Coordination
 
@@ -149,7 +179,8 @@ atomically before dispatch. Fencing counts as protection only where the target o
 boundary enforces it; a generated token alone is not protection. This does not protect against
 writers outside Actraforge.
 Source §2, §3. Layer core (conflict rules) + runtime (atomic reservation). Checked by planned
-(week 12). Lab signal: duplicate/conflicting effects. Status: planned.
+(week 12); canonical resource keys (AC-30 … AC-35) are checked by
+`tests/unit/test_action_contract.py`. Lab signal: duplicate/conflicting effects. Status: planned.
 
 **INV-16 — Release does not change outcome.**
 Quarantine release or risk-release changes coordination state only; the action's outcome,
@@ -169,8 +200,10 @@ Source §2. Layer runtime (separate types for projection vs authoritative state)
 Cancellation before dispatch prevents the write. Cancellation after a possible dispatch is
 recorded as such, never reported as "no effect", keeps the resource reservation until the outcome
 is resolved, and does not stop reconciliation.
-Source §3, §5 week 11. Layer core + runtime. Checked by planned (week 11). Lab signal: false
-failure / duplicate effect after cancel. Status: planned.
+Source §3, §5 week 11. Layer core + runtime. Checked by `tests/unit/test_outcome_contract.py`
+(core: with an unresolved attempt, cancellation `AFTER_POSSIBLE_DISPATCH` only stops writes, leaves
+the resolution unchanged and never makes it terminal); runtime planned (week 11). Lab signal: false
+failure / duplicate effect after cancel. Status: partial.
 
 **INV-19 — Every operator override is attributed and audited.**
 Every approval, reconciliation verdict, release, risk-release and attestation records the
@@ -182,7 +215,8 @@ Status: planned.
 Domain decisions are pure functions of their inputs: no I/O, clock reads, randomness, environment
 access or hidden global state; the same inputs always give the same decision and reason code.
 Source §2 ("Pure Core"). Layer core. Enforced by `tests/unit/test_domain_purity.py` (AST
-allowlist) and property tests. Status: enforced (for current modules).
+allowlist over every module under `src/actraforge/domain/`) and property tests. Status: enforced
+(for current modules).
 
 ---
 
@@ -191,50 +225,76 @@ allowlist) and property tests. Status: enforced (for current modules).
 **INV-I1 — Links only through trusted identity.** Different request keys are linked to the same
 intent only through an authorized stable intent handle or an author-defined, versioned fingerprint
 match; never through embeddings, similarity or untrusted claims.
+Layer core (link rules) + runtime (intent store). Checked by planned (weeks 14–15). Status: planned.
 
 **INV-I2 — Ambiguity is a conflict, not a merge.** A fingerprint match with an unresolved action
 and no explicit authorized link yields a conflict; the system never silently treats two requests as
 one action.
+Layer core + runtime. Checked by planned (weeks 14–15). Status: planned.
 
 **INV-I3 — Intent scope.** Fingerprint matching happens only inside the declared scope (tenant,
 and principal/resource where declared); never across tenants, and conflict responses do not
 disclose other scopes (with INV-14).
+Layer runtime. Checked by planned (weeks 14–15, cross-tenant tests). Status: planned.
 
 **INV-I4 — Legitimate second effects remain possible.** After the earlier action is resolved, a
 fresh intent with an identical effect is admitted or rejected by explicit policy; a fingerprint
 match never claims that two intentions are identical.
+Layer core + runtime. Checked by planned (weeks 14–15). Status: planned.
 
 **INV-I5 — Intent handles cannot be hijacked.** A principal can attach a request only to intents
 it is authorized for; a spoofed or foreign handle is rejected without disclosing its existence.
+Layer runtime. Checked by planned (weeks 14–15). Status: planned.
 
 ## 3. Delivery (INV-D1 … INV-D4) — week 17
 
 **INV-D1 — Delivery is not outcome.** Delivery status (queued, acknowledged, pending, expired) is
 a separate axis; no delivery state implies applied or verified.
+Layer core + runtime. Enforced by the separate `DeliveryStatus` axis and A-1 … A-4
+(OUTCOME_SEMANTICS §3). Checked by `tests/unit/test_outcome_contract.py` (all 128 delivery ×
+outcome × basis combinations: `CONFIRMED_APPLIED` needs trusted evidence whatever the delivery
+status); delivery tracking planned (week 17). Status: partial.
 
 **INV-D2 — A possibly pending command blocks conflicting writes.** While an earlier command may
 still be queued or pending at the target, a new conflicting write is not dispatched (INV-15), unless
 an authorized risk-release exists.
+Layer core + runtime. Within one action, checked by `tests/unit/test_outcome_contract.py` (with an
+unresolved attempt the resolution is never `VERIFIED` and never terminal except
+`CLOSED_BY_OPERATOR`); across actions with INV-15, planned (weeks 12, 17). Status: partial.
 
 **INV-D3 — Expiry alone does not prove non-execution.** Command expiry establishes
 `CONFIRMED_NOT_APPLIED` only together with the evidence required by `RECOVERY_DECISION_TABLE.md`
 §3 item 3.
+Layer core. Checked by `tests/unit/test_outcome_contract.py` (an `EXPIRED` delivery gives
+`CONFIRMED_NOT_APPLIED` only with basis `TRUSTED_EVIDENCE`) and `tests/unit/test_action_contract.py`
+(AC-46, AC-47 expiry deadline boundaries with clock skew); evaluation of expiry evidence planned
+(weeks 3, 17). Status: partial.
 
 **INV-D4 — Late effects become new assessments.** An effect or evidence arriving after resolution
 creates a new (possibly disputed) assessment (INV-03); it is never dropped and never rewrites history.
+Layer core + runtime. Checked by planned (weeks 3, 13, 17). Status: planned.
 
 ## 4. Attribution (INV-A1 … INV-A3) — week 16
 
 **INV-A1 — Attribution needs a trusted linkage.** "Caused by this action/attempt" is claimed only
 when a trusted target mechanism links the effect to our operation identity (target-echoed operation
 ID, trusted event correlation); metadata copied into untrusted payloads never attributes.
+Layer core + adapters. Checked by `tests/unit/test_outcome_contract.py` (core: `ATTRIBUTED` only
+with verification `VERIFIED` and history `CONFIRMED_APPLIED`, and `CONFIRMED_APPLIED` only on
+trusted evidence); evaluation of trusted linkage planned (week 16). Status: partial.
 
 **INV-A2 — Pre-existing goals are never attributed.** `ALREADY_SATISFIED` never carries
 attribution to the current action (with INV-02).
+Layer core. Enforced by `derive_attribution`. Checked by `tests/unit/test_outcome_contract.py`
+(every verification × history pair and every valid action combination). Status: enforced (core
+derivation); agent-facing reporting planned.
 
 **INV-A3 — Missing attribution is explicit.** When the target cannot provide linkage, the result
 states "goal satisfied, attribution unknown"; the limitation is recorded with the action
 definition.
+Layer core + runtime. Checked by `tests/unit/test_outcome_contract.py` (a verified goal with an
+`UNKNOWN` history gives `UNATTRIBUTED`); recording the limitation with the definition planned
+(week 16). Status: partial.
 
 ## 5. Lab (INV-L1 … INV-L3) — weeks 4–5, 22
 
@@ -251,8 +311,8 @@ trace and metrics; every published result includes them.
 
 | Status | Invariants |
 |---|---|
-| enforced | INV-20 |
-| partial | INV-04, INV-05 (core decision enforced; runtime gating planned) |
+| enforced | INV-20, INV-A2 (core derivation) |
+| partial | INV-01, INV-02, INV-04, INV-05, INV-12, INV-18, INV-D1, INV-D2, INV-D3, INV-A1, INV-A3 (core enforced; runtime, evidence evaluation or reporting planned) |
 | planned | all others |
 
 Update this table and each invariant's status whenever enforcement or tests land. A change that

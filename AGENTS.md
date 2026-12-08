@@ -34,8 +34,10 @@ pass; report the conflict instead.
 
 - `src/actraforge/domain/` is the **pure core**: deterministic, no I/O, no third-party imports.
   - Allowed imports: `__future__`, `abc`, `collections`, `collections.abc`, `dataclasses`,
-    `datetime`, `decimal`, `enum`, `functools`, `itertools`, `re`, `types`, `typing`, and
-    `actraforge.domain.*`. Nothing else. This is enforced by `tests/unit/test_domain_purity.py`.
+    `datetime`, `decimal`, `enum`, `functools`, `hashlib`, `itertools`, `json`, `re`, `types`,
+    `typing`, `unicodedata`, and `actraforge.domain.*`. Nothing else. (`hashlib`, `json` and
+    `unicodedata` serve the canonical value model and hashing, `docs/contracts/ACTION_CONTRACT.md`
+    §5–§6; `json` is used only to parse text, never to serialize canonical bytes.) This is enforced by `tests/unit/test_domain_purity.py`.
   - No clock reads (`datetime.now`, `utcnow`, `today`, `time.*`), no randomness, no `uuid4`,
     no environment access, no logging. Time and identifiers are passed in as values.
   - Model with `@dataclass(frozen=True, slots=True)` and `enum.Enum`/`StrEnum`. Pydantic belongs

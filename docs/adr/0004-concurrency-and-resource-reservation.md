@@ -66,7 +66,9 @@ itself (maximum attempts 1, ADR 0002). In that transaction:
 4. Authorization, delegation grants (ADR 0003) and approval binding (scope hash, versions, expiry)
    are re-checked against current policy using trusted facts (INV-09, INV-10).
 5. The recovery decision is computed by the pure core over the **PostgreSQL attempt history**
-   (`decide_after_attempt`, RECOVERY_DECISION_TABLE), not from workflow memory.
+   (`decide_after_attempt`, RECOVERY_DECISION_TABLE), not from workflow memory. The full write
+   permission evaluated at this step is `write_permitted` (OUTCOME_SEMANTICS §5.2), of which this
+   decision is the first condition.
 6. The attempt's dispatch intent is inserted under a unique constraint on
    `(action, attempt number)`, and the reservation moves to `QUARANTINED`.
 

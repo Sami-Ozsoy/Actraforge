@@ -1,8 +1,11 @@
 # Actraforge — Threat model
 
-Status: draft, revision 1 (2026-12-07). Scope: v0.1, single self-hosted deployment. This document
+Status: draft, revision 2 (2026-12-08; revision 1 2026-12-07). Scope: v0.1, single self-hosted deployment. This document
 names what Actraforge protects, from whom, where the trust boundaries are, and which threats are
 mitigated, planned or accepted as limits. It is reviewed at every milestone and fully before v1.0.
+
+Revision 2 adds the declaration risks (§5.6) that `ACTION_CONTRACT.md` §7 and §8.2 refer to, and
+updates the status of the threats the week 2 contracts address (T-08, T-40 … T-44).
 
 Related: [`PRD.md`](PRD.md), [`adr/`](adr/README.md),
 [`contracts/INVARIANTS.md`](contracts/INVARIANTS.md). Method: STRIDE per trust boundary, plus
@@ -76,7 +79,8 @@ Mitigations below hold only under these assumptions. Breaking one is out of scop
   service accounts can write to them.
 - **AS-A2** Action authors declare semantics truthfully, and trusted adapters behave as written.
 - **AS-A3** Target capabilities hold as declared. If a target documents that a rejected request is
-  not retained, it is not; if it enforces an operation key window, it does.
+  not retained, it is not; if it enforces an operation key window, it does. The target profile
+  fields whose failure the runtime cannot detect are listed in §5.6.
 - **AS-A4** Clock skew between runtime and target is bounded by the margin declared per target.
 - **AS-A5** Credentials issued to principals are kept by their holders; a stolen agent credential
   is treated as a compromised agent (bounded by its permissions), not as a broken boundary.
@@ -99,7 +103,7 @@ Status: **designed** (decided in an ADR or contract; tests planned), **planned**
 | T-05 | T | Agent retries blindly or resubmits the same intention with a new request key to cause a duplicate effect. | Request keys deduplicate per principal (INV-08); resource reservation blocks a second managed write while the first is unresolved (INV-15); intent identity links resubmissions. | designed (ADR 0004); intent identity planned |
 | T-06 | S, T | Agent reports success to its user, or submits "evidence" that its action worked. | Agent statements are advisory; only trusted evidence verifies (INV-01, INV-12). Actraforge status is the reference, not the agent. | designed |
 | T-07 | I | Agent learns about other tenants or other principals through IDs, conflicts, errors or request-key collisions. | Tenant comes from the credential; every lookup is tenant-scoped; not-found and conflict responses do not disclose existence (INV-14). Request keys are scoped per principal. | designed (ADR 0003, 0004); DB isolation mechanism planned |
-| T-08 | T | Payload changed between admission and dispatch (by the agent, a bug or a replay). | Admission stores an immutable request with canonical payload hash; same key with another hash is a conflict; approvals bind to the scope hash (INV-10). | designed; canonical hashing planned |
+| T-08 | T | Payload changed between admission and dispatch (by the agent, a bug or a replay). | Admission stores an immutable request with canonical payload hash; same key with another hash is a conflict; approvals bind to the scope hash (INV-10). | designed (`ACTION_CONTRACT.md` §5, §6; canonical hashing implemented in the core) |
 | T-09 | D | Agent floods submissions or reserves many resources so others cannot write ("quarantine as a weapon"). | Reservation only on resources the principal is authorized to write; rate limits and quotas per principal and tenant; operator risk-release with audit as the escape hatch. | planned |
 | T-10 | E | Privileged tools (approve, release, reconcile) exposed to agents through MCP or SDK. | They exist only on the management API; agent MCP and client SDK do not contain them; tests per entry point. | designed (ADR 0001) |
 | T-11 | — | A prompt-injected agent submits an action that is authorized but harmful. | Actraforge does not judge intent. Policy and approval requirements per action kind are the control; risky actions should require approval. | limit |
@@ -127,11 +131,11 @@ Status: **designed** (decided in an ADR or contract; tests planned), **planned**
 
 | ID | STRIDE | Threat | Mitigation | Status |
 | --- | --- | --- | --- | --- |
-| T-40 | S | A network attacker or third party injects a fake target response or callback. | Adapters authenticate the target channel; unauthenticated callbacks are advisory and cannot resolve an outcome. | designed (principle); evidence model planned |
-| T-41 | T | Target acknowledges but does not apply, or applies later. | ACK is not success; delivery status is separate from outcome; verification needs trusted, fresh evidence. | designed (PRD §6) |
-| T-42 | T | Stale read makes an absent effect look present, or the reverse. | Freshness and correlation rules; contradictions become disputed assessments (INV-03). | planned (evidence model) |
+| T-40 | S | A network attacker or third party injects a fake target response or callback. | Adapters authenticate the target channel; unauthenticated callbacks are advisory and cannot resolve an outcome. | designed (`EVIDENCE_MODEL.md` §3, T-1 … T-7) |
+| T-41 | T | Target acknowledges but does not apply, or applies later. | ACK is not success; delivery status is separate from outcome; verification needs trusted, fresh evidence. | designed (`OUTCOME_SEMANTICS.md` §3, `EVIDENCE_MODEL.md` E-1) |
+| T-42 | T | Stale read makes an absent effect look present, or the reverse. | Freshness and correlation rules; contradictions become disputed assessments (INV-03). | designed (`EVIDENCE_MODEL.md` §6, X-1 … X-3) |
 | T-43 | T | A gateway or proxy error is mistaken for a target rejection, unlocking a retry. | Only rejections by the target itself, of a documented kind, count as `CONFIRMED_NOT_APPLIED` (recovery table §3). | designed |
-| T-44 | S | Copied operation IDs or metadata make someone else's effect look like ours. | Attribution only where the target guarantees linkage; otherwise goal satisfaction without attribution (INV-02). | planned (attribution) |
+| T-44 | S | Copied operation IDs or metadata make someone else's effect look like ours. | Attribution only where the target guarantees linkage; otherwise goal satisfaction without attribution (INV-02). Operation-key correlation counts only where the target itself echoes the key (`EVIDENCE_MODEL.md` C-2). | designed; attribution evaluation planned (week 16) |
 | T-45 | T | Unmanaged writer changes the resource during or after our action. | Not prevented. Verification may see disputed or changed state; reported, not hidden. | limit |
 | T-46 | T | Fencing token presented to a target that ignores it, giving false confidence. | Fencing counts as protection only where the target or a trusted boundary enforces it. | designed (ADR 0004) |
 
@@ -142,6 +146,24 @@ Status: **designed** (decided in an ADR or contract; tests planned), **planned**
 | T-50 | I | Lab ground truth leaks into the runtime, making results look better than reality. | Runtime never imports `lab/`; simulated targets only through adapters; import-boundary test (planned with the Lab package). | designed (AGENTS.md §3) |
 | T-51 | T | Benchmark results are selected or altered. | Seeds, versions, raw counts, denominators and environment are published with every result. | designed (PRD §9) |
 | T-52 | T | Malicious dependency or CI action. | `uv.lock` committed and CI runs `--locked`; dependency additions need explicit approval; CI actions pinned by SHA before release; dependency scanning. | partial |
+
+### 5.6 Declarations (target profile and action definition)
+
+The runtime takes these declarations as true (AS-A2, AS-A3). It cannot detect that one is false;
+the contracts only limit what a false one can do. Every declaration is part of an immutable,
+versioned definition or profile bound to the action at admission by its hash (`ACTION_CONTRACT.md`
+AC-1 … AC-5), so a corrected declaration is a new version and never changes an admitted action.
+Capability probes (later releases) can find counterexamples but cannot prove a declaration.
+
+| ID | STRIDE | Threat | Mitigation | Status |
+| --- | --- | --- | --- | --- |
+| T-60 | T | A resource kind's `id_case` does not match the target: a case-insensitive target declared `SENSITIVE` lets two resource keys name one real resource, so the reservation does not block a conflicting write (INV-15). | Declared per resource kind; `ASCII_INSENSITIVE` lowercases ASCII letters only, and an id that is not NFC after lowercasing is rejected (AC-30). | limit |
+| T-61 | T | One physical resource is reachable from two tenants. Resource keys include the tenant, so writes from the two tenants are not coordinated. | Deployment rule: each physical resource belongs to one tenant (`ACTION_CONTRACT.md` §7). | limit |
+| T-62 | T | A source that serves cached or shadow copies is declared `read_semantics = LIVE`. An old read is treated as observed at request time and can pass the freshness bound, so a stale state can verify a goal or support a wrong conclusion (T-42). | Declared per source; `SNAPSHOT` reads without a source timestamp have an unknown earliest bound and cannot be fresh (`EVIDENCE_MODEL.md` §6.1). | limit |
+| T-63 | T | A source declared `state_versioned` does not keep a strictly increasing counter (for example it reports an ETag or a value that can return to an earlier one), or a write declared `write_bumps_state_version` does not bump it. An unchanged version then wrongly proves that an expired write did not apply, which permits a new attempt and a duplicate effect. | E-8 excludes ETags, content hashes and timestamps; baseline and later read come from the same source; the rule applies only to `STATE` actions with `write_bumps_state_version` (AC-60). | limit |
+| T-64 | T | Time bounds are too small: `max_transit_ms`, `max_dispatch_latency_ms` or `max_clock_skew_ms`. The idempotency window is judged `OPEN` after the target's deduplication window has ended, so a same-key resend can apply twice; or a command expiry is judged passed while the command can still run. | Conservative window and expiry formulas (§8.2, AC-46, AC-47); the worker aborts a send that would start after `intent_at + max_dispatch_latency_ms − max_transit_ms`; AC-63 requires `max_dispatch_latency_ms > max_transit_ms`. | limit |
+| T-65 | T | Target guarantees are overstated: `dedup_window_ms`, `definitive_rejection_codes`, `operation_key_echo` or `status_applied_means_effect`. A wrong `CONFIRMED_NOT_APPLIED` permits a new attempt; a wrong echo or status meaning gives a wrong attribution or verification. | Each is a separate declared field with its own rule (E-1, E-2, C-2, C-8); target rejections count only for documented codes (T-43). | limit |
+| T-66 | — | `settle_ms` is shorter than the target needs to make a write visible. Goal reads come too early and report the goal as not holding. | A goal that does not hold never establishes `CONFIRMED_NOT_APPLIED` and never permits a write by itself (`EVIDENCE_MODEL.md` §7.1), so the result is a false failure report, not a duplicate. | limit |
 
 ## 6. Out of scope for v0.1
 
@@ -162,7 +184,8 @@ Status: **designed** (decided in an ADR or contract; tests planned), **planned**
 - **TOCTOU after dispatch.** Authorization, approval and delegation are checked immediately before
   dispatch; a revocation after that cannot recall a command already sent.
 - **Declared semantics.** Retry safety rests on the author's declaration and the target's
-  behaviour. Wrong declarations can produce duplicate effects that the runtime cannot detect.
+  behaviour. Wrong declarations can produce duplicate effects that the runtime cannot detect
+  (§5.6).
 
 ## 8. Verification
 
@@ -175,5 +198,7 @@ Security tests live in `tests/security/` once the runtime exists. At minimum, be
 - Credential leakage scan of responses, logs, traces and events (T-33).
 - Revocation before dispatch (T-34), release and risk-release audit (T-20, T-22).
 - Lab import-boundary test (T-50).
+- Lab scenarios with deliberately wrong declarations, showing that the failure is the one §5.6
+  documents and nothing worse (T-60 … T-66).
 
 A passing suite shows the absence of known counterexamples, not the absence of vulnerabilities.

@@ -16,10 +16,13 @@ ALLOWED_STDLIB = {
     "decimal",
     "enum",
     "functools",
+    "hashlib",
     "itertools",
+    "json",
     "re",
     "types",
     "typing",
+    "unicodedata",
 }
 FORBIDDEN_NAMES = {
     "now",
@@ -85,7 +88,7 @@ def _purity_violations(source: str, package: str = DOMAIN_PACKAGE) -> list[str]:
             elif node.attr in FORBIDDEN_NAMES:
                 violations.append(f"line {node.lineno}: forbidden attribute {node.attr}")
         elif isinstance(node, ast.Name):
-            if node.id in FORBIDDEN_BUILTINS:
+            if isinstance(node.ctx, (ast.Load, ast.Del)) and node.id in FORBIDDEN_BUILTINS:
                 violations.append(f"line {node.lineno}: forbidden builtin {node.id}")
             elif node.id in FORBIDDEN_NAMES:
                 violations.append(f"line {node.lineno}: forbidden name {node.id}")
@@ -146,6 +149,7 @@ def test_domain_modules_remain_pure() -> None:
         ("delattr(x, 'field')", "forbidden builtin delattr"),
         ("hash(x)", "forbidden builtin hash"),
         ("id(x)", "forbidden builtin id"),
+        ("f = id", "forbidden builtin id"),
         ("object.__subclasses__()", "forbidden dunder attribute __subclasses__"),
         ("x.__class__", "forbidden dunder attribute __class__"),
         ("decimal.getcontext()", "forbidden attribute getcontext"),
@@ -167,6 +171,7 @@ def test_purity_checker_rejects_forbidden_source(source: str, violation: str) ->
     [
         "from .recovery import RecoveryContext\nfrom .. import domain",
         "import collections.abc",
+        "class P:\n    id: str",
         "x.astimezone(tz)",
         "x.astimezone(tz=tz)",
     ],

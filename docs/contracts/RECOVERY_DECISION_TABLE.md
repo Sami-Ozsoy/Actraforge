@@ -1,6 +1,6 @@
 # Recovery decision table — after a write attempt
 
-Status: initial (week 1), revision 2. Covers only the decision taken after a write attempt, from
+Status: initial (week 1), revision 4. Covers only the decision taken after a write attempt, from
 the action's **write history** and the declared retry safety. Evidence evaluation, verification,
 delivery status, reservations, quarantine and reconciliation deadlines are added in weeks 3, 12,
 13, 17 and 18 and will extend this contract.
@@ -11,6 +11,16 @@ Revision 2 (2026-11-25): decisions are taken over the whole write history of the
 most recent attempt only. Revision 1 allowed a blind resend when a retry attempt was recorded but
 not sent after an earlier attempt with unknown outcome (row 1), and a new attempt after a later
 attempt was rejected while an earlier one was still unknown (row 4).
+
+Revision 3 (2026-12-07, week 2): the decision table is unchanged. `NEW_ATTEMPT` now always starts a
+new operation with a new, never reused operation key (revision 2 left the key to the author, which
+let late or replayed evidence about an old operation clear a new unknown attempt); "effect absent"
+in §3 item 3 is defined; the window of §4 has one exact formula.
+
+Revision 4 (2026-12-08, week 2): the decision table is unchanged. §3 item 3 follows
+`EVIDENCE_MODEL.md` revision 3 (no freshness requirement, which could make a recorded conclusion
+lapse; the state-version path only for writes declared to change a strictly increasing version);
+an aborted resend is classified.
 
 ## 1. Per-attempt input: `AttemptOutcome`
 
@@ -56,8 +66,13 @@ Only these establish that an attempt did not and cannot later take effect. The f
 2. A target-confirmed cancellation or tombstone of the operation (or its operation key) that the
    target guarantees prevents later application.
 3. A target-enforced command expiry whose deadline has passed by the target's clock with a
-   clock-skew margin, **together with** trusted, fresh, correlated state evidence observed after
-   that deadline that the effect is absent. Expiry alone does not prove past non-execution.
+   clock-skew margin (`ACTION_CONTRACT.md` §8.4), **together with** trusted, correlated evidence
+   observed after that deadline that the effect is absent, of a kind defined as "effect-absent
+   evidence" in `EVIDENCE_MODEL.md` §7.1 (an operation status "never executed", or an unchanged
+   strictly increasing state version for a write declared to change it). A goal check showing the
+   target state does not hold is not such evidence: the write may have applied and been
+   overwritten. Expiry alone does not prove past non-execution. No freshness is needed: after the
+   deadline the command can no longer apply, so absence observed then stays true.
 
 Not sufficient, therefore `UNKNOWN`: timeouts; connection errors; HTTP 5xx; 429/rate limiting;
 409 or similar "key in use / request in progress / duplicate key" conflicts; any error produced by
@@ -80,7 +95,7 @@ A declared capability is an assumption, not a proven property of the target.
 
 | Member | Meaning |
 |---|---|
-| `OPEN` | Known to remain open until the retry reaches the target: measured from the **earliest** dispatch of that key, minus a margin covering clock skew **and** the maximum dispatch latency. |
+| `OPEN` | Known to remain open until the retry reaches the target: measured from the **earliest** dispatch of that key, minus a margin covering clock skew **and** the maximum dispatch latency. Exact formula: `ACTION_CONTRACT.md` §8.2. |
 | `CLOSED` | Known to have expired. |
 | `UNKNOWN` | Cannot be established. |
 | `NOT_APPLICABLE` | The operation has no key/window. |
@@ -94,8 +109,8 @@ A declared capability is an assumption, not a proven property of the target.
 |---|---|
 | `DISPATCH` | First dispatch may proceed (no write of this action was ever sent). |
 | `PROCEED_TO_VERIFY` | Stop writing; verify the goal through trusted evidence. |
-| `RETRY_SAME_OPERATION_KEY` | Resend with the identical target operation key and the identical canonical request (same payload hash). The dispatcher must re-check the window deadline immediately before sending and abort the send if it has passed. |
-| `NEW_ATTEMPT` | A new write attempt is safe because every earlier dispatched attempt provably never applies. Key choice for the new attempt is declared by the action author; safety does not depend on it. |
+| `RETRY_SAME_OPERATION_KEY` | Resend with the identical target operation key and the identical canonical request (same payload hash). The dispatcher must re-check the window deadline immediately before sending and abort the send if it has passed. An aborted send is recorded durably before anything is sent; that attempt is then `NOT_DISPATCHED` (§1). If the abort cannot be recorded, the attempt is `UNKNOWN`. |
+| `NEW_ATTEMPT` | A new write attempt is safe because every earlier dispatched attempt provably never applies. It starts a new operation with a new operation key, generated by the runtime and never reused (`ACTION_CONTRACT.md` §8.1); reusing a key would let late evidence about the earlier operation be applied to the new one (`EVIDENCE_MODEL.md` C-4, C-10). |
 | `RECONCILE` | Do not write; establish the outcome of the earlier attempts first. |
 | `STOP` | No further write attempts for this action. |
 
