@@ -1,6 +1,6 @@
 # Evidence model
 
-Status: draft, revision 3 (2026-12-08, week 2). Core rules only: what makes evidence trusted, how
+Status: draft, revision 4 (2026-12-08, week 3). Core rules only: what makes evidence trusted, how
 its time is represented, when it is fresh, how it is correlated with an operation or action, which
 axes it may change, and what a contradiction is. Week 3 implements the evaluation as pure
 functions; week 13 adds adapters, evidence kinds per target and late-evidence handling. Later
@@ -19,6 +19,19 @@ that can repeat; a recomputation after reads went stale could drop a recorded di
 conclusion; "the latest read" was undefined among overlapping reads, so a newer undetermined read
 could be skipped; expiry had no deadline; reads did not say which resource they concern; the
 evidence and attempt records lacked fields the rules use.
+
+Revision 4 (2026-12-08) aligns the model with `STATE_MACHINE.md`. An attempt whose dispatch intent
+is recorded but whose send has not started yet (send state `INTENT`) is now assessed by its own row
+AA-0 and takes no evidence, and key-correlated delivery signals skip it (C-5). The open questions
+of §7.3 and §8 on clearing a dispute are answered by `STATE_MACHINE.md` §6. G-4 now says
+explicitly that the effect evidence must belong to the confirmed attempt's operation. An independent
+review of the implementation then found that an effect event of another type was not counted as
+applied evidence (fixed in E-7 and C-3), that an attempt conflict was not a sticky input (§7.3),
+and that the valid-input rules and the provenance of a verification were unstated (§7, §7.3). The
+review of the state machine found that C-9 kept the duplicate with the earliest `received_at`
+instead of the first ingested one; C-9 now names ingestion order. A second review found that C-4
+measured key-correlated not-applied evidence from the latest `intent_at`, although the request is
+sent later, at send start; C-4 now measures from the latest possible arrival of that request.
 
 The axes this model feeds are defined in [`OUTCOME_SEMANTICS.md`](OUTCOME_SEMANTICS.md). The
 evidence sufficient for `CONFIRMED_NOT_APPLIED` is listed in
@@ -47,7 +60,8 @@ Declared parameters come from [`ACTION_CONTRACT.md`](ACTION_CONTRACT.md).
    neither the passage of time nor a re-evaluation can drop them (INV-03, INV-D4).
 7. **Evaluation is pure.** Evaluation functions take the evidence records, the earlier recorded
    conclusions, the action definition, the target profile, the attempt records and the evaluation
-   time `now` as values (ADR 0006).
+   time `now` as values (ADR 0006). In code that value is named `runtime_time`: the domain purity
+   test bans the identifier `now`.
 
 ## 2. Evidence record
 
@@ -159,7 +173,10 @@ response never counts as a state read, whatever it echoes.
   types differ. The adapter only supplies the state; the predicate is evaluated by the domain, and
   its result is the read's **goal result**.
 - **E-7** `EFFECT_OCCURRED` carries `effect_type`; it concerns the action's goal only if
-  `effect_type` equals the definition's `EffectGoal.effect_type`.
+  `effect_type` equals the definition's `EffectGoal.effect_type`. The type limits only goal
+  verification (C-8, G-4). For the attempt axes, an operation-correlated `EFFECT_OCCURRED` of any
+  type, for a `STATE` or an `EFFECT` action, is applied evidence (C-3): the target reports that it
+  executed something under this operation, so the operation cannot be concluded not applied.
 - **E-8** A `state_version` is accepted only from a source the profile declares `state_versioned`:
   a target-maintained integer revision counter of the resource that strictly increases with every
   write applied to it and never repeats or goes back. An ETag, a content hash or a timestamp is not a
@@ -197,6 +214,9 @@ An **operation** is one operation key. Its attempts are the first send under tha
 The attempt's assessments (delivery, outcome, basis) are recorded separately and append-only
 (OUTCOME_SEMANTICS §3). An attempt whose send the worker aborted, with the abort durably recorded
 before anything was sent, is assessed `NOT_DISPATCHED` by the dispatch guard (recovery table §5).
+An attempt whose intent is recorded but whose send has not started (`STATE_MACHINE.md` §3.3, send
+state `INTENT`) is **unsent**: no request of it exists yet, so no evidence can be about it (AA-0).
+The evaluation receives the ids of aborted and of unsent attempts as two disjoint sets.
 
 - **C-1** Operation-level evidence needs `REQUEST_BOUND` or `OPERATION_KEY`. With `RESOURCE_KEY` or
   `NONE` it is stored but changes no attempt axis.
@@ -204,7 +224,7 @@ before anything was sent, is assessed `NOT_DISPATCHED` by the dispatch guard (re
   `operation_key_echo` (the target records and reports the key itself; `ACTION_CONTRACT.md` AC-55).
   A key that merely appears in a payload field the target stores and returns, or in metadata a
   third party can copy, never correlates (INV-A1, T-44).
-- **C-3** Evidence that **an operation applied** (`APPLIED`, `EFFECT_OCCURRED`), whether
+- **C-3** Evidence that **an operation applied** (`APPLIED`, `EFFECT_OCCURRED` of any `effect_type`), whether
   request-bound to one of its attempts or correlated by its key, applies to every attempt of that
   operation. This relies on the declared `OPERATION_KEY_DEDUP`: the target applies an operation at
   most once.
@@ -212,13 +232,18 @@ before anything was sent, is assessed `NOT_DISPATCHED` by the dispatch guard (re
   - request-bound (`REJECTED_DEFINITIVE`): to that attempt only, never to other attempts of the same
     operation;
   - key-correlated (`CANCELLED_FINAL`, `NEVER_EXECUTED`): to every attempt of the operation, but only
-    if its observation window starts after the latest dispatch intent of that operation
-    (`observed.earliest > ` that intent's `intent_at`). Earlier not-applied evidence says nothing
-    about later resends;
+    if its observation window starts after the latest moment a request of the operation's latest
+    dispatch intent can have reached the target: `observed.earliest > intent_at +
+    max_dispatch_latency_ms + max_clock_skew_ms` of that intent (the same bound as the idempotency
+    window, `ACTION_CONTRACT.md` §8.2). A request is sent at its send start, which may come up to
+    the send cutoff after its intent (`STATE_MACHINE.md` §3.3), so a bound at `intent_at` alone would
+    let a cancellation observed between intent and send count for a request sent after it. Earlier
+    not-applied evidence says nothing about later resends;
   - expiry (AA-6): to every attempt of the operation, because all of them carry the same deadline
     (`ACTION_CONTRACT.md` AC-46).
-- **C-5** Delivery signals apply to the attempt they are request-bound to, or to the latest attempt
-  of the operation if key-correlated.
+- **C-5** Delivery signals apply to the attempt they are request-bound to, or, if key-correlated,
+  to the latest attempt of the operation that is neither aborted nor unsent. If the operation has
+  no such attempt, a key-correlated delivery signal applies to none.
 
 ### 5.2 Goal correlation
 
@@ -237,7 +262,13 @@ before anything was sent, is assessed `NOT_DISPATCHED` by the dispatch guard (re
 
 - **C-9** Pushed evidence with a `source_event_id` already ingested from the same source is stored
   as a duplicate and ignored by evaluation. Pushes without a source event id are evaluated, but C-4's
-  time condition still applies to them.
+  time condition still applies to them. "Already ingested" means earlier in ingestion order, never
+  earlier `received_at`: the evaluation input lists the evidence in ingestion order (ascending
+  evidence watermark, `STATE_MACHINE.md` §4), and among trusted records with the same source and
+  `source_event_id` the evaluation keeps the first in that order. Newly ingested evidence therefore
+  never replaces a record already used. (A new dispatch intent adds correlation values, so older
+  records about the new key join the snapshot; they can only change non-sticky values such as
+  delivery or verification, never a recorded conclusion.)
 - **C-10** Operation keys are unpredictable and never reused (`ACTION_CONTRACT.md` §8), so a replayed
   genuine message about an old operation cannot correlate with a new one.
 
@@ -295,8 +326,9 @@ simply old.
   `max_dispatch_latency_ms` and, for reads, by `settle_ms`.
 - The **reference point** of an action with at least one dispatched attempt (an attempt not
   `NOT_DISPATCHED`) is
-  `max(intent_at of every attempt, observed.latest of every record that made an attempt
-  CONFIRMED_APPLIED) + settle_ms`.
+  `max(intent_at of every attempt, observed.latest of every applied-evidence record (C-3) that
+  applies to an attempt that is neither aborted nor unsent) + settle_ms`. This includes applied
+  evidence of an attempt assessed AA-2; that only moves the point later.
   Aborted attempts are included; that only moves the point later. With no dispatched attempt the
   reference point is undefined and no read is "after the reference point".
   "Observed after the reference point" means `observed.earliest ≥` the reference point. A read
@@ -312,6 +344,23 @@ applied, an effect that happened stays happened).
 
 ## 7. Evaluation
 
+**Valid input.** An evaluation input is refused (the evaluation raises) unless:
+- the definition references the profile and `validate_definition(definition, profile)` reports no
+  violation (`ACTION_CONTRACT.md` AC-5 and §3);
+- for a `StateGoal`, every payload pointer of its goal pairs resolves in the payload;
+- attempt ids and numbers are unique and every attempt has the action's id;
+- every attempt has `intent_at ≤ now`, and every evidence record `received_at ≤ now`;
+- all attempts of an operation carry the same `target_request_hash` and `expires_at`, and
+  `expires_at` is present iff the definition has `command_expiry_ms`, and then equals the
+  operation's first `intent_at + command_expiry_ms` (AC-46);
+- the aborted and unsent id sets are disjoint subsets of the attempt ids; recorded conclusions refer
+  to attempts that are neither aborted nor unsent (an attempt may carry both a recorded not-applied
+  conclusion and a recorded conflict; it is then AA-2);
+- evidence ids are unique.
+
+Whether an input is valid never depends on which evidence records are present, other than their
+ids and `received_at`.
+
 Only trusted evidence takes part. Advisory evidence is listed with the action and may set a
 "review requested" flag; nothing else.
 
@@ -321,15 +370,25 @@ For one attempt, the trusted evidence that applies to it under C-3, C-4 and C-5 
 
 | # | Evidence present (first match wins) | `DeliveryStatus` | `AttemptOutcome` | `AssessmentBasis` |
 | --- | --- | --- | --- | --- |
+| AA-0 | The attempt is unsent (§5.1). No evidence applies to it, of any kind or correlation, including C-3 and C-4. | `NO_RESPONSE` | `UNKNOWN` | `NO_CONCLUSIVE_EVIDENCE` |
 | AA-1 | Dispatch guard proves no send | `NOT_SENT` | `NOT_DISPATCHED` | `DISPATCH_GUARD` |
-| AA-2 | Both applied evidence (C-3) and a not-applied conclusion of AA-4…AA-6 (§8 X-1) | as AA-7 | `UNKNOWN` | `CONFLICTING_EVIDENCE` |
+| AA-2 | The attempt has a recorded conflict (§7.3), or applied evidence (C-3) together with a not-applied conclusion of AA-4…AA-6 or a recorded `CONFIRMED_NOT_APPLIED` (§8 X-1) | as AA-7 | `UNKNOWN` | `CONFLICTING_EVIDENCE` |
 | AA-3 | Applied evidence (C-3) | as AA-7, at least `ACKNOWLEDGED` | `CONFIRMED_APPLIED` | `TRUSTED_EVIDENCE` |
 | AA-4 | `REJECTED_DEFINITIVE` (E-2) | `REJECTED` | `CONFIRMED_NOT_APPLIED` | `TRUSTED_EVIDENCE` |
 | AA-5 | `CANCELLED_FINAL` with capability `TARGET_CANCELLATION` | `CANCELLED` | `CONFIRMED_NOT_APPLIED` | `TRUSTED_EVIDENCE` |
 | AA-6 | Capability `COMMAND_EXPIRY`, the operation's deadline has passed (`ACTION_CONTRACT.md` AC-47: `now ≥ expires_at + max_clock_skew_ms`), **and** effect-absent evidence (below) for the operation with `observed.earliest > expires_at + max_clock_skew_ms`. An `EXPIRED` signal is neither required nor sufficient. | `EXPIRED` | `CONFIRMED_NOT_APPLIED` | `TRUSTED_EVIDENCE` |
+| AA-RECORDED | A recorded `CONFIRMED_NOT_APPLIED` (§7.3) and none of AA-4…AA-6 matches now | the recorded delivery value | `CONFIRMED_NOT_APPLIED` | `TRUSTED_EVIDENCE` |
 | AA-7 | Anything else | latest delivery signal, else `NO_RESPONSE` | `UNKNOWN` | `NO_CONCLUSIVE_EVIDENCE` |
 
 AA-4, AA-5 and AA-6 are exactly recovery table §3 items 1, 2 and 3.
+
+AA-0 is conservative: an unsent attempt may still be sent, so it counts as `UNKNOWN`, like any
+attempt between its intent and its first response (recovery table §5). Its `intent_at` still counts
+as a dispatch intent wherever this model uses one (C-4 "latest dispatch intent", the expiry
+baseline, the first dispatch and the reference point of §6.2), because those uses only make a
+conclusion harder to reach. An unsent attempt never carries a recorded `CONFIRMED_NOT_APPLIED`
+(§7.3); an input that says so is invalid. Applied evidence of its operation still confirms the
+operation's other, sent attempts (C-3).
 
 **Effect-absent evidence** (AA-6) for an operation is one of:
 
@@ -383,7 +442,7 @@ out before the latest reads are taken. Two sets are used:
 | G-1 | The goal is not verifiable: no capability and authoritative source for it (OUTCOME_SEMANTICS §2.3, `ACTION_CONTRACT.md` AC-56) | `UNVERIFIABLE` |
 | G-2 | A contradiction X-1 (`EFFECT` only) or X-2 exists, or a `DISPUTED` verification was recorded earlier (§7.3) | `DISPUTED` |
 | G-3 | No write was dispatched; `STATE` action; the pre-dispatch set is non-empty and every one of its latest reads is `GOAL_HOLDS` | `ALREADY_SATISFIED` |
-| G-4 | `EFFECT` action; an attempt is `CONFIRMED_APPLIED` and C-8 evidence exists | `VERIFIED` |
+| G-4 | `EFFECT` action; an attempt is `CONFIRMED_APPLIED` and C-8 evidence correlated to **that attempt's operation** exists (OUTCOME_SEMANTICS §4.2, §4.3) | `VERIFIED` |
 | G-5 | `STATE` action; a write was dispatched; the post-reference set is non-empty and every one of its latest reads is `GOAL_HOLDS` | `VERIFIED` |
 | G-6 | `STATE` action; a write was dispatched; the post-reference set is non-empty and every one of its latest reads is `GOAL_NOT_HOLDS` | `NOT_SATISFIED` |
 | G-7 | A write was dispatched and some trusted goal evidence exists, but none qualifies above (stale, a latest read `GOAL_UNDETERMINED`, before the reference point, or a pre-dispatch read) | `INCONCLUSIVE` |
@@ -409,13 +468,18 @@ Notes:
 ### 7.3 Recording and sealing
 
 - Each evaluation that changes an attempt assessment or the verification is recorded, with `now`
-  and the evidence ids it used. Evaluation is a fold: its inputs are the evidence **and** the
+  and the evidence ids it used: per attempt, the records that decided its row; for the
+  verification, the records that decided its G row (the latest reads for G-3, G-5 and G-6, the
+  effect records for G-4, the contradicting pair for an X-2 found now, the goal evidence considered
+  for G-7; none for G-1, G-8 or a dispute taken from the recorded input). Evaluation is a fold: its inputs are the evidence **and** the
   earlier recorded conclusions.
-- Two recorded conclusions are sticky inputs: an attempt's `CONFIRMED_NOT_APPLIED` (§7.1, recorded
-  conclusions) and a `DISPUTED` verification (G-2). Conditions that depend on time, such as the
+- Three recorded conclusions are sticky inputs: an attempt's `CONFIRMED_NOT_APPLIED` (§7.1,
+  AA-RECORDED), an attempt's conflict (basis `CONFLICTING_EVIDENCE`, X-1; it stays AA-2) and a
+  `DISPUTED` verification (G-2). Conditions that depend on time, such as the
   freshness of the two reads in X-2, are judged once, at the evaluation that records the
   conclusion. A later evaluation, whatever triggers it and however much time has passed, starts from
-  them. Only `STATE_MACHINE.md` (week 3) defines how a recorded dispute is cleared.
+  them. In v0.1 a recorded dispute is never cleared; the only exit is operator closure
+  (`STATE_MACHINE.md` §6).
 - Other verification values are derived again at each evaluation from the evidence. A `VERIFIED`
   whose reads have gone stale becomes `INCONCLUSIVE`, which is the safe direction.
 - Before a `STATE` action is sealed as `VERIFIED` (OUTCOME_SEMANTICS §5.4), the verification is
@@ -446,9 +510,10 @@ resend the applied evidence and AA-4 gives it a not-applied conclusion, so X-1 m
 `DISPUTED` although both can be true. This is accepted in v0.1: it stops writing and asks for an
 operator, and it is rare because a resend happens only while the first outcome is unknown.
 
-A contradiction does not clear by itself (§7.3). How a disputed action that is not sealed returns
-to `OPEN` or `IN_DOUBT` is decided in `STATE_MACHINE.md` (week 3). After sealing, contradicting
-evidence only sets `post_close_dispute` (OUTCOME_SEMANTICS §5.4).
+A contradiction does not clear by itself (§7.3). In v0.1 a disputed action that is not sealed
+never returns to `OPEN` or `IN_DOUBT`; it ends only by operator closure (`STATE_MACHINE.md` §6).
+After sealing, contradicting evidence only sets `post_close_dispute` (OUTCOME_SEMANTICS §5.4,
+`STATE_MACHINE.md` §9).
 
 ## 9. Relation to other contracts
 
@@ -488,11 +553,27 @@ evidence only sets `post_close_dispute` (OUTCOME_SEMANTICS §5.4).
     never before `expires_at + max_clock_skew_ms`.
   - An `EFFECT` goal is never verified by uncorrelated evidence, by a `TARGET_RESPONSE`, or by an
     event of another `effect_type` (C-8).
+  - An unsent attempt (AA-0) is always `NO_RESPONSE` / `UNKNOWN` / `NO_CONCLUSIVE_EVIDENCE`, and
+    adding any evidence correlated to it or to its operation never changes that.
 - **Week 13:** adapters, per-target evidence kinds, signature verification, clock offset
   measurement, late evidence.
 
 ## 11. Open points
 
-- How a disputed action that is not sealed is resolved: `STATE_MACHINE.md` (week 3).
+- **Evidence about an aborted operation.** Trusted applied evidence correlated to an operation whose
+  attempts are all aborted contradicts the dispatch guard. Today it changes no attempt (AA-1) and
+  leaves the verification at most `INCONCLUSIVE` (G-7); applied evidence request-bound to an aborted
+  attempt whose operation has a sent attempt confirms that sent attempt (C-3), which is the
+  conservative direction. Whether the first case becomes a contradiction that blocks writing and
+  sealing is decided in week 13 together with `STATE_MACHINE.md` §13; the dispatch-guard protocol
+  (`STATE_MACHINE.md` §3.3) is tested by the week 11 crash tests.
+- **Delivery-signal timing.** C-5 has no time condition: a key-correlated delivery signal observed
+  before the latest resend's `intent_at` is credited to that resend. It changes only
+  `DeliveryStatus`, never an outcome; week 13.
+- **Duplicate across trust levels.** C-9 de-duplicates among trusted records of the action's
+  tenant; an advisory first copy does not suppress a later trusted copy from the same source. Trust
+  is fixed per source (§3.2), so this needs a source whose trust changed; week 13.
+- ~~How a disputed action that is not sealed is resolved~~: decided in `STATE_MACHINE.md` §6
+  (never cleared in v0.1; operator closure only).
 - Clock offset measurement and monitoring per worker and target: week 13.
 - Retention and redaction of evidence content: week 7 (audit/redaction schema).

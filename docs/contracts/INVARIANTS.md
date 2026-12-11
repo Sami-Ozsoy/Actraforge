@@ -1,6 +1,8 @@
 # Invariants
 
-Status: draft, revision 3 (2026-12-08, week 2; revision 2 2026-12-07, revision 1 2026-11-25).
+Status: draft, revision 4 (2026-12-08, week 3; revision 3 2026-12-08, revision 2 2026-12-07,
+revision 1 2026-11-25). Revision 4 maps the invariants to the week 3 evidence evaluation and state
+machine tests (`EVIDENCE_MODEL.md` §7, `STATE_MACHINE.md` §11).
 Revision 2 aligns INV-07 and INV-11 with ADR 0005 and ADR 0003. Revision 3 maps the invariants to
 the week 2 contract tests and gives the intent, delivery and attribution invariants the same
 fields as the core ones. Derived from `Actraforge_ROADMAP.md` §2
@@ -41,8 +43,10 @@ Source §3, §11 ("false VERIFIED"). Layer core. Enforced by the resolution deri
 (`actraforge.domain.evidence`); evidence evaluation planned (weeks 3, 13). Checked by
 `tests/unit/test_outcome_contract.py` (resolution `VERIFIED` only with verification `VERIFIED`, a
 dispatched write and no unresolved attempt, over all 21,168 valid action combinations) and
-`tests/unit/test_evidence_contract.py` (an advisory record is never `TRUSTED`); evaluation tests
-planned (weeks 3, 13). Lab signal: false success. Status: partial.
+`tests/unit/test_evidence_contract.py` (an advisory record is never `TRUSTED`); the evaluation by
+`tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py` (stale, pre-reference, unqualified and write-response reads never verify; G-3/G-5/G-6 witnessed
+by the latest fresh reads; advisory and foreign evidence change nothing); adapters planned
+(week 13). Lab signal: false success. Status: partial (core enforced).
 
 **INV-02 — Goal, attribution and attestation are separate facts.**
 Goal satisfaction, attribution (our execution caused it) and operator attestation/risk acceptance
@@ -58,10 +62,12 @@ Status: partial.
 **INV-03 — Append-only history; contradictions become disputes.**
 Attempt history, assessments and audit records are append-only. Evidence contradicting a terminal
 assessment creates a `DISPUTED` assessment; it never silently overwrites the earlier one.
-Source §3. Layer core + runtime (DB). Enforced by pure transitions (week 3) and append-only tables
-(week 7). Checked by planned (weeks 3, 7, 13); the derivation of `DISPUTED` from a conflicting
-attempt (OUTCOME_SEMANTICS §5.3) is already checked by `tests/unit/test_outcome_contract.py`.
-Status: planned.
+Source §3. Layer core + runtime (DB). Enforced by pure transitions (`actraforge.domain.state_machine`:
+append-only attempts, sticky not-applied/applied/conflict/dispute flags, guards E-c and E-d,
+`STATE_MACHINE.md` §6) and append-only tables (week 7). Checked by
+`tests/unit/test_outcome_contract.py` (derivation of `DISPUTED`), `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py` (X-1 in any arrival order,
+sticky conclusions monotone) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-5, ST-6); tables planned (week 7). Status: partial (core
+enforced).
 
 **INV-04 — A timeout is not proof of non-execution.**
 Timeout, lost response, connection reset or crash after the dispatch intent is durably recorded
@@ -71,8 +77,10 @@ Source §3. Layer core + runtime. Enforced by recovery contract and dispatch gua
 Checked by `tests/unit/test_recovery_decision_table.py` (core) and
 `tests/unit/test_outcome_contract.py` (A-1 … A-4 over all 128 delivery × outcome × basis
 combinations: `CONFIRMED_NOT_APPLIED` only on trusted evidence with delivery `REJECTED`,
-`CANCELLED` or `EXPIRED`; an `UNKNOWN` attempt is never `NOT_SENT`); crash injection planned
-(week 11).
+`CANCELLED` or `EXPIRED`; an `UNKNOWN` attempt is never `NOT_SENT`); the evaluation by `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py`
+(every `CONFIRMED_NOT_APPLIED` has an AA-4 … AA-6 witness or a recorded one; an unsent attempt is
+`UNKNOWN`, AA-0); the send protocol by `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (an attempt that ever reached `SENDING` is never
+`NOT_DISPATCHED`, ST-5); crash injection planned (week 11).
 Lab signal: unsafe retries. Status: partial.
 
 ### Retry and dispatch
@@ -85,7 +93,9 @@ that no earlier attempt applies; `NEVER_RETRY` allows at most one dispatched wri
 Refined by INV-R1 … INV-R9 in `RECOVERY_DECISION_TABLE.md`.
 Source §3, §11 ("unsafe write retry"). Layer core + runtime. Enforced by
 `actraforge.domain.recovery`; runtime gating planned (week 9, 11).
-Checked by `tests/unit/test_recovery_*.py`, `tests/property/test_recovery_properties.py`.
+Checked by `tests/unit/test_recovery_*.py`, `tests/property/test_recovery_properties.py`, and for
+the dispatch guards of `STATE_MACHINE.md` §5.3 (G-E, G-W, G-K, G-I, send cutoff and resend window)
+by `tests/unit/test_state_machine_contract.py` and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-3, ST-12).
 Lab signal: duplicate effects, unsafe retries. Status: partial (core enforced).
 
 **INV-06 — No hidden write retries.**
@@ -105,7 +115,11 @@ goes to operator review, with no new start. A start request with no claimed run 
 because any new run must still win the claim before it can act. (Revision 2; revision 1 required
 operator review for every ambiguous start.)
 Source §2, §5 week 8. Layer runtime. Enforced by the lifecycle state machine, run claim and
-pre-dispatch transaction in PostgreSQL ([ADR 0005](../adr/0005-source-of-truth.md)). Checked by planned (week 8). Lab signal: duplicate effects. Status: planned.
+pre-dispatch transaction in PostgreSQL ([ADR 0005](../adr/0005-source-of-truth.md)). The core rules
+(forward-only lifecycle, claim token set once, no move from `REVIEW` back to `RUNNING`, intent and
+send start only with the claim) are checked by `tests/unit/test_state_machine_contract.py` and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py`
+(ST-1, ST-3, ST-4); runtime planned (week 8). Lab signal: duplicate effects. Status: partial (core
+rules enforced).
 
 ### Admission
 
@@ -178,21 +192,26 @@ is dispatched unless an authorized, audited risk-release is recorded. Reservatio
 atomically before dispatch. Fencing counts as protection only where the target or a trusted
 boundary enforces it; a generated token alone is not protection. This does not protect against
 writers outside Actraforge.
-Source §2, §3. Layer core (conflict rules) + runtime (atomic reservation). Checked by planned
-(week 12); canonical resource keys (AC-30 … AC-35) are checked by
+Source §2, §3. Layer core (conflict rules) + runtime (atomic reservation). The per-action
+reservation states (forward only, no intent or send start after release, risk-release only by an
+operator) are checked by `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-2) and `tests/unit/test_state_machine_contract.py`; cross-action
+conflicts planned (week 12); canonical resource keys (AC-30 … AC-35) are checked by
 `tests/unit/test_action_contract.py`. Lab signal: duplicate/conflicting effects. Status: planned.
 
 **INV-16 — Release does not change outcome.**
 Quarantine release or risk-release changes coordination state only; the action's outcome,
 resolution and evidence are unchanged.
-Source §3. Layer core. Checked by planned (week 12). Status: planned.
+Source §3. Layer core. Checked by `tests/unit/test_state_machine_contract.py` (`RiskRelease` and
+sealing change only the reservation) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-10); runtime planned (week 12). Status: partial.
 
 **INV-17 — Projections never authorize.**
 Authorization, reservation, release and dispatch decisions read authoritative state (PostgreSQL
 coordination records or the workflow itself), never the sequence-versioned ledger projection. A
 stale projection may only be displayed, marked as stale.
-Source §2. Layer runtime (separate types for projection vs authoritative state). Checked by planned
-(week 8). Status: planned.
+Source §2. Layer runtime (separate types for projection vs authoritative state). In the core,
+lifecycle events are never decision inputs: `tests/unit/test_event_structure.py` (no domain function
+takes an event type; `sequence` is never read by a decision, `STATE_MACHINE.md` §10.4). Projection
+types planned (week 8). Status: partial.
 
 ### Cancellation and operations
 
@@ -202,7 +221,9 @@ recorded as such, never reported as "no effect", keeps the resource reservation 
 is resolved, and does not stop reconciliation.
 Source §3, §5 week 11. Layer core + runtime. Checked by `tests/unit/test_outcome_contract.py`
 (core: with an unresolved attempt, cancellation `AFTER_POSSIBLE_DISPATCH` only stops writes, leaves
-the resolution unchanged and never makes it terminal); runtime planned (week 11). Lab signal: false
+the resolution unchanged and never makes it terminal), `tests/unit/test_state_machine_contract.py`
+(cancellation before dispatch seals `CANCELLED`; between intent and send start it prevents the send;
+after a send start the action stays `IN_DOUBT`) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-9); runtime planned (week 11). Lab signal: false
 failure / duplicate effect after cancel. Status: partial.
 
 **INV-19 — Every operator override is attributed and audited.**
@@ -267,12 +288,15 @@ unresolved attempt the resolution is never `VERIFIED` and never terminal except
 §3 item 3.
 Layer core. Checked by `tests/unit/test_outcome_contract.py` (an `EXPIRED` delivery gives
 `CONFIRMED_NOT_APPLIED` only with basis `TRUSTED_EVIDENCE`) and `tests/unit/test_action_contract.py`
-(AC-46, AC-47 expiry deadline boundaries with clock skew); evaluation of expiry evidence planned
-(weeks 3, 17). Status: partial.
+(AC-46, AC-47 expiry deadline boundaries with clock skew); expiry evidence (AA-6: deadline passed
+and effect-absent evidence after it; never from an `EXPIRED` signal alone) by `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py`; runtime planned
+(week 17). Status: partial (core enforced).
 
 **INV-D4 — Late effects become new assessments.** An effect or evidence arriving after resolution
 creates a new (possibly disputed) assessment (INV-03); it is never dropped and never rewrites history.
-Layer core + runtime. Checked by planned (weeks 3, 13, 17). Status: planned.
+Layer core + runtime. Checked by `tests/unit/test_state_machine_contract.py` (late evaluations after
+sealing, `post_close_dispute` by `STATE_MACHINE.md` §9 rules 1–4) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-10: a sealed
+resolution never changes); runtime planned (weeks 13, 17). Status: partial.
 
 ## 4. Attribution (INV-A1 … INV-A3) — week 16
 
