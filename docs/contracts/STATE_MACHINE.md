@@ -947,6 +947,16 @@ Required for the implementation (week 3):
 
 ## 13. Open points
 
+- **Resend that can never start.** An operation is sent twice: the first outcome stays `UNKNOWN`, the
+  second is rejected definitively. The history is `UNKNOWN` with an open window, so recovery row 5 and
+  G-W permit another same-key intent, but send-start guard 7 refuses it every time, and an aborted send
+  does not use the attempt budget. Nothing unsafe is sent, but a caller that retries without waiting
+  loops and adds an aborted attempt each time. Found by the week 4 lab driver, which bounds it with its
+  poll limit. The loop ends at the latest when the deduplication window ends, but until then each
+  aborted intent also moves the reference point and the arrival bound of C-4 later. Before the runtime
+  dispatches (week 9), `RecordDispatchIntent` should refuse such an intent under the same condition as
+  guard 7, and it must be decided whether `write_permitted` changes with it.
+
 - **Liveness:** reconciliation deadlines, backoff and automatic escalation to `REVIEW` when
   reconciliation never concludes: weeks 12 and 18.
 - **Approvals:** approval states and their binding (INV-10) reach the machine only as

@@ -143,7 +143,7 @@ Status: **designed** (decided in an ADR or contract; tests planned), **planned**
 
 | ID | STRIDE | Threat | Mitigation | Status |
 | --- | --- | --- | --- | --- |
-| T-50 | I | Lab ground truth leaks into the runtime, making results look better than reality. | Runtime never imports `lab/`; simulated targets only through adapters; import-boundary test (planned with the Lab package). | designed (AGENTS.md §3) |
+| T-50 | I | Lab ground truth leaks into the runtime, making results look better than reality. | Runtime never imports `lab/`; simulated targets only through adapters; import-boundary test (`tests/unit/test_lab_imports.py`). | partial: imports tested; the runtime starts in week 6 |
 | T-51 | T | Benchmark results are selected or altered. | Seeds, versions, raw counts, denominators and environment are published with every result. | designed (PRD §9) |
 | T-52 | T | Malicious dependency or CI action. | `uv.lock` committed and CI runs `--locked`; dependency additions need explicit approval; CI actions pinned by SHA before release; dependency scanning. | partial |
 

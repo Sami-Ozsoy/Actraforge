@@ -1,8 +1,9 @@
 # Invariants
 
-Status: draft, revision 4 (2026-12-08, week 3; revision 3 2026-12-08, revision 2 2026-12-07,
+Status: draft, revision 5 (2026-12-19, week 4; revision 4 2026-12-08, revision 3 2026-12-08, revision 2 2026-12-07,
 revision 1 2026-11-25). Revision 4 maps the invariants to the week 3 evidence evaluation and state
-machine tests (`EVIDENCE_MODEL.md` §7, `STATE_MACHINE.md` §11).
+machine tests (`EVIDENCE_MODEL.md` §7, `STATE_MACHINE.md` §11). Revision 5 maps the Lab invariants to
+the week 4 simulated target (`SIMULATED_TARGET.md`).
 Revision 2 aligns INV-07 and INV-11 with ADR 0005 and ADR 0003. Revision 3 maps the invariants to
 the week 2 contract tests and gives the intent, delivery and attribution invariants the same
 fields as the core ones. Derived from `Actraforge_ROADMAP.md` §2
@@ -323,20 +324,26 @@ Layer core + runtime. Checked by `tests/unit/test_outcome_contract.py` (a verifi
 ## 5. Lab (INV-L1 … INV-L3) — weeks 4–5, 22
 
 **INV-L1 — Runtime learns target reality only through adapters.** `src/actraforge` never imports
-`lab`; enforced by an architecture test (week 4).
+`lab`, and the lab's own adapter and driver never import its ground truth. Checked by
+`tests/unit/test_lab_imports.py` (SIMULATED_TARGET SL-1 … SL-5, source checks only). Status: partial
+(the runtime itself starts in week 6).
 
 **INV-L2 — Independent ground truth.** Lab evaluators compute metrics from simulator ground truth,
-never from runtime records or runtime-reported outcomes.
+never from runtime records or runtime-reported outcomes. The simulator imports nothing from
+`actraforge`. Checked by `tests/unit/test_lab_imports.py` (SL-2) and, for the week 4 scenarios, by the
+truth oracle in `tests/lab_support.py`; evaluators planned (week 22). Status: partial.
 
 **INV-L3 — Reproducibility.** The same seed, scenario, versions and configuration produce the same
-trace and metrics; every published result includes them.
+trace and metrics; every published result includes them. Checked by
+`tests/property/test_lab_properties.py` (equal results and traces on a second run) and SL-4 (no clock,
+randomness or threads); seeds planned (week 5), metrics planned (week 22). Status: partial.
 
 ## 6. Coverage summary
 
 | Status | Invariants |
 |---|---|
 | enforced | INV-20, INV-A2 (core derivation) |
-| partial | INV-01, INV-02, INV-04, INV-05, INV-12, INV-18, INV-D1, INV-D2, INV-D3, INV-A1, INV-A3 (core enforced; runtime, evidence evaluation or reporting planned) |
+| partial | INV-01, INV-02, INV-04, INV-05, INV-12, INV-18, INV-D1, INV-D2, INV-D3, INV-A1, INV-A3 (core enforced; runtime, evidence evaluation or reporting planned); INV-L1, INV-L2, INV-L3 |
 | planned | all others |
 
 Update this table and each invariant's status whenever enforcement or tests land. A change that
