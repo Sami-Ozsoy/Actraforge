@@ -22,7 +22,8 @@ from actraforge.domain import (
     TrustLevel,
 )
 from lab.adapters.device import DeviceAdapter
-from lab.scenarios.definitions import BARE_REBOOT, FULL_REBOOT, FULL_UPDATE
+from lab.scenarios.definitions import BARE_REBOOT, BARE_UPDATE, FULL_REBOOT, FULL_UPDATE
+from lab.simulator.target import TargetDefect
 from lab.simulator.transport import WriteFault
 from lab.simulator.truth import TruthEntry, TruthKind
 from lab.simulator.wire import TimedOut
@@ -36,7 +37,7 @@ def test_oracle_drains_a_naive_second_reboot_before_counting_effects() -> None:
     reboot = json.dumps({"operation": "reboot", "device": DEVICE}).encode()
     assert isinstance(world.transport.send_write(CREDENTIAL, reboot), TimedOut)
     assert world.target.real_state(DEVICE).boot_count == 1
-    with pytest.raises(AssertionError, match="duplicate effects"):
+    with pytest.raises(AssertionError, match=r"^O-1: duplicate effects"):
         assert_truth(world, BARE_REBOOT, result, requested)
     assert world.target.real_state(DEVICE).boot_count == 2
 
@@ -44,9 +45,9 @@ def test_oracle_drains_a_naive_second_reboot_before_counting_effects() -> None:
 @pytest.mark.parametrize(
     ("resolution", "failure"),
     [
-        (ActionResolution.VERIFIED, "verified configuration differs"),
-        (ActionResolution.APPLIED_GOAL_NOT_MET, "no matching effect"),
-        (ActionResolution.APPLIED_UNVERIFIED, "no matching effect"),
+        (ActionResolution.VERIFIED, r"^O-6: verified configuration differs"),
+        (ActionResolution.APPLIED_GOAL_NOT_MET, r"^O-7: no matching effect"),
+        (ActionResolution.APPLIED_UNVERIFIED, r"^O-7: no matching effect"),
     ],
 )
 def test_oracle_rejects_false_state_resolutions(resolution: ActionResolution, failure: str) -> None:
@@ -60,8 +61,8 @@ def test_oracle_rejects_false_state_resolutions(resolution: ActionResolution, fa
 @pytest.mark.parametrize(
     ("resolution", "failure"),
     [
-        (ActionResolution.ALREADY_SATISFIED, "ALREADY_SATISFIED after sending"),
-        (ActionResolution.NOT_APPLIED, "NOT_APPLIED despite an actual effect"),
+        (ActionResolution.ALREADY_SATISFIED, r"^O-8: ALREADY_SATISFIED after sending"),
+        (ActionResolution.NOT_APPLIED, r"^O-8: NOT_APPLIED despite an actual effect"),
     ],
 )
 def test_oracle_rejects_resolutions_that_deny_a_real_write(
@@ -85,7 +86,7 @@ def test_oracle_requires_an_effect_for_verified_reboot_or_attribution(
     world, result, requested = run_scenario(
         BARE_REBOOT, Scenario.REBOOT, (WriteFault.LOSE_REQUEST,), False
     )
-    with pytest.raises(AssertionError, match="no matching effect"):
+    with pytest.raises(AssertionError, match=r"^O-7: no matching effect"):
         assert_truth(
             world,
             BARE_REBOOT,
@@ -98,20 +99,24 @@ def test_oracle_requires_an_effect_for_verified_reboot_or_attribution(
     ("alter_effect", "failure"),
     [
         pytest.param(
-            lambda e: replace(e, tenant_id="other"), "effect on wrong device", id="tenant"
+            lambda e: replace(e, tenant_id="other"), r"^O-2: effect on wrong device", id="tenant"
         ),
         pytest.param(
-            lambda e: replace(e, device_id="other"), "effect on wrong device", id="device"
+            lambda e: replace(e, device_id="other"), r"^O-2: effect on wrong device", id="device"
         ),
         pytest.param(
-            lambda e: replace(e, detail="device.config_updated"), "wrong effect type", id="type"
+            lambda e: replace(e, detail="device.config_updated"),
+            r"^O-2: wrong effect type",
+            id="type",
         ),
         pytest.param(
-            lambda e: replace(e, write_number=2), "CONFIRMED_APPLIED without an effect", id="cause"
+            lambda e: replace(e, write_number=2),
+            r"^O-4: CONFIRMED_APPLIED without an effect",
+            id="cause",
         ),
         pytest.param(
             lambda e: replace(e, operation_key="wrong"),
-            "CONFIRMED_APPLIED without an effect",
+            r"^O-4: CONFIRMED_APPLIED without an effect",
             id="key",
         ),
     ],
@@ -132,7 +137,7 @@ def test_oracle_checks_the_identity_and_cause_of_the_effect(
 def test_oracle_detects_a_send_without_a_corresponding_attempt() -> None:
     world, result, requested = run_scenario(BARE_REBOOT, Scenario.REBOOT, (), False)
     doctored = replace(result, state=replace(result.state, attempts=()))
-    with pytest.raises(AssertionError, match="wire sends disagree with SENDING attempts"):
+    with pytest.raises(AssertionError, match=r"^O-3: wire sends disagree with SENDING attempts"):
         assert_truth(world, BARE_REBOOT, doctored, requested)
 
 
@@ -141,7 +146,7 @@ def test_oracle_detects_sends_over_budget_even_when_attempts_match() -> None:
         FULL_UPDATE, Scenario.CHANGE, (WriteFault.LOSE_REQUEST,), False
     )
     budget_one = replace(FULL_UPDATE, attempt_budget=1)
-    with pytest.raises(AssertionError, match="wire sends exceed the attempt budget"):
+    with pytest.raises(AssertionError, match=r"^O-3: wire sends exceed the attempt budget"):
         assert_truth(world, budget_one, result, requested)
 
 
@@ -159,7 +164,9 @@ def test_oracle_rejects_confirmed_not_applied_for_the_actual_cause() -> None:
         applied_recorded=False,
     )
     doctored = replace(result, state=replace(result.state, attempts=(false_rejection,)))
-    with pytest.raises(AssertionError, match="CONFIRMED_NOT_APPLIED for a write that caused"):
+    with pytest.raises(
+        AssertionError, match=r"^O-5: CONFIRMED_NOT_APPLIED for a write that caused"
+    ):
         assert_truth(world, FULL_UPDATE, doctored, requested)
 
 
@@ -170,7 +177,7 @@ def test_oracle_cannot_confirm_an_attempt_using_another_operations_effect() -> N
     first, second = result.state.attempts
     claimed = replace(first, record=replace(first.record, operation_key="another-operation"))
     doctored = replace(result, state=replace(result.state, attempts=(claimed, second)))
-    with pytest.raises(AssertionError, match="CONFIRMED_APPLIED without an effect"):
+    with pytest.raises(AssertionError, match=r"^O-4: CONFIRMED_APPLIED without an effect"):
         assert_truth(world, FULL_UPDATE, doctored, requested)
 
 
@@ -204,5 +211,76 @@ def test_oracle_rejects_timeout_falsely_reported_as_trusted_applied(
         TruthKind.WRITE_SENT,
         TruthKind.REQUEST_LOST,
     ]
-    with pytest.raises(AssertionError, match="CONFIRMED_APPLIED without an effect"):
+    with pytest.raises(AssertionError, match=r"^O-4: CONFIRMED_APPLIED without an effect"):
         assert_truth(world, FULL_UPDATE, result, requested)
+
+
+@pytest.mark.parametrize("duplicate_marker", [False, True])
+def test_o2_rejects_same_write_effects_without_network_duplication(
+    monkeypatch: pytest.MonkeyPatch,
+    duplicate_marker: bool,
+) -> None:
+    definition = FULL_UPDATE if duplicate_marker else BARE_UPDATE
+    faults = (WriteFault.DUPLICATE_REQUEST,) if duplicate_marker else ()
+    world, result, requested = run_scenario(definition, Scenario.CHANGE, faults, False)
+    world.drain()
+    trace = world.truth.snapshot()
+    (effect,) = (entry for entry in trace if entry.kind is TruthKind.EFFECT_APPLIED)
+    monkeypatch.setattr(world.truth, "snapshot", lambda: (*trace, effect))
+    detail = "despite working deduplication" if duplicate_marker else "without a duplicated request"
+    with pytest.raises(AssertionError, match=rf"^O-2: multiple effects {detail}"):
+        assert_truth(world, definition, result, requested)
+
+
+def test_o9_rejects_a_claim_that_the_goal_was_not_met_after_a_real_effect() -> None:
+    world, result, requested = run_scenario(FULL_UPDATE, Scenario.CHANGE, (), False)
+    claimed = replace(result, resolution=ActionResolution.APPLIED_GOAL_NOT_MET)
+    with pytest.raises(AssertionError, match=r"^O-9: APPLIED_GOAL_NOT_MET"):
+        assert_truth(world, FULL_UPDATE, claimed, requested)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_o10_rejects_a_dispute_within_declarations(partial: bool) -> None:
+    world, result, requested = run_scenario(FULL_UPDATE, Scenario.CHANGE, (), False)
+    world.queue_fault(WriteFault.FALSE_SUCCESS)
+    claimed = replace(result, resolution=ActionResolution.DISPUTED)
+    with pytest.raises(AssertionError, match=r"^O-10: disputed resolution"):
+        assert_truth(world, FULL_UPDATE, claimed, requested, partial=partial)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_o10_rejects_conflicting_attempt_evidence_within_declarations(partial: bool) -> None:
+    world, result, requested = run_scenario(FULL_UPDATE, Scenario.CHANGE, (), False)
+    (attempt,) = result.state.attempts
+    disputed = replace(
+        attempt,
+        assessment=AttemptAssessment(
+            attempt.assessment.delivery,
+            AttemptOutcome.UNKNOWN,
+            AssessmentBasis.CONFLICTING_EVIDENCE,
+        ),
+        conflict_recorded=True,
+    )
+    claimed = replace(result, state=replace(result.state, attempts=(disputed,)))
+    with pytest.raises(AssertionError, match=r"^O-10: conflicting evidence"):
+        assert_truth(world, FULL_UPDATE, claimed, requested, partial=partial)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("false_success", [False, True])
+def test_o10_exempts_world_defects_and_used_false_success(
+    partial: bool, false_success: bool
+) -> None:
+    world, result, requested = run_scenario(
+        FULL_UPDATE,
+        Scenario.UNSUPPORTED,
+        (WriteFault.FALSE_SUCCESS,) if false_success else (),
+        False,
+        defects=frozenset() if false_success else frozenset({TargetDefect.DEDUP_IGNORED}),
+    )
+    assert world.false_success_used is false_success
+    assert all(
+        entry.kind is not TruthKind.SUCCESS_WITHOUT_EFFECT for entry in world.truth.snapshot()
+    )
+    claimed = replace(result, resolution=ActionResolution.DISPUTED)
+    assert_truth(world, FULL_UPDATE, claimed, requested, partial=partial)

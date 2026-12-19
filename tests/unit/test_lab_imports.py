@@ -24,6 +24,9 @@ STDLIB_IMPORTS = frozenset(
 )
 WIRE = "lab.simulator.wire"
 CLOCK = "lab.simulator.clock"
+SCHEDULE = "lab.simulator.schedule"
+PLAN = "lab.simulator.plan"
+TRANSPORT = "lab.simulator.transport"
 WIRE_IMPORTS = {
     WIRE: frozenset({"Transport", "Delivered", "TimedOut"}),
     CLOCK: frozenset({"ManualClock"}),
@@ -69,7 +72,11 @@ def _forbidden(owner: str, module: str, names: tuple[str, ...]) -> str | None:
         ):
             return "SL-2"
         if _within(module, "lab.simulator"):
-            return "§2" if owner in {CLOCK, WIRE, "lab.simulator.truth"} else None
+            if owner in {CLOCK, WIRE, "lab.simulator.truth", SCHEDULE}:
+                return "§2"
+            if owner == PLAN and module != TRANSPORT:
+                return "§2"
+            return None
     if _caller(owner):
         if _within(module, "lab.simulator") and (
             module not in WIRE_IMPORTS or not names or not WIRE_IMPORTS[module].issuperset(names)
@@ -175,6 +182,9 @@ def test_lab_import_boundaries_sl_1_through_sl_5() -> None:
         ("lab.adapters.device", "from ..simulator.wire import GroundTruth", "SL-3"),
         ("lab.scenarios.definitions", "from lab.simulator.clock import ManualClock", "§2"),
         ("lab.simulator.clock", "from .truth import GroundTruth", "§2"),
+        (SCHEDULE, "from .clock import ManualClock", "§2"),
+        (PLAN, "from .target import DeviceFeatures", "§2"),
+        (PLAN, "import random", "SL-4"),
         ("lab.simulator.__init__", '"""Simulator."""\nfrom .truth import GroundTruth', "§2"),
         ("lab.adapters.device", "import importlib; importlib.import_module(name)", "SL-5"),
         (
@@ -228,6 +238,8 @@ def test_checker_rejects_each_sl_4_module(module: str) -> None:
         ("lab.scenarios.driver", "from lab.simulator.wire import Transport"),
         ("lab.adapters.device", "self._x"),
         ("lab.simulator.target", "from .truth import GroundTruth"),
+        (SCHEDULE, "from heapq import heappush"),
+        (PLAN, "from .transport import WriteFault"),
         ("lab.simulator.__init__", '"""Simulator."""'),
         ("actraforge.domain.foo", "from .. import domain"),
     ],

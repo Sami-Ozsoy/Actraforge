@@ -15,6 +15,11 @@ class TruthKind(StrEnum):
     WRITE_ACCEPTED = "WRITE_ACCEPTED"
     EFFECT_APPLIED = "EFFECT_APPLIED"
     RESPONSE_LOST = "RESPONSE_LOST"
+    REQUEST_DELAYED = "REQUEST_DELAYED"
+    REQUEST_DUPLICATED = "REQUEST_DUPLICATED"
+    COMMAND_QUEUED = "COMMAND_QUEUED"
+    COMMAND_EXPIRED = "COMMAND_EXPIRED"
+    SUCCESS_WITHOUT_EFFECT = "SUCCESS_WITHOUT_EFFECT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,9 +39,9 @@ class TruthEntry:
 class GroundTruth:
     """Keep the simulator's actual history and expose immutable snapshots."""
 
-    def __init__(self) -> None:
+    def __init__(self, flush_due: Callable[[], None] | None = None) -> None:
         self._entries: list[TruthEntry] = []
-        self._flush_due: Callable[[], None] | None = None
+        self._flush_due = flush_due
 
     def snapshot(self) -> tuple[TruthEntry, ...]:
         """Complete due effects and return a copy of the history."""
@@ -55,6 +60,8 @@ class GroundTruth:
         operation_key: str | None = None,
         detail: str | None = None,
     ) -> None:
+        if self._flush_due is not None:
+            self._flush_due()
         if self._entries and at < self._entries[-1].at:
             raise ValueError("Ground truth timestamps must be nondecreasing")
         self._entries.append(

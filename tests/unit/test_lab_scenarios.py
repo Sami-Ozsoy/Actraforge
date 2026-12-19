@@ -55,6 +55,7 @@ from lab.scenarios.definitions import (
     FULL_REBOOT,
     FULL_UPDATE,
     PROFILES,
+    QUEUE_PROFILE,
 )
 from lab.simulator.target import BARE_FEATURES, FULL_FEATURES, DeviceState
 from lab.simulator.transport import WriteFault
@@ -133,7 +134,11 @@ ROWS = _parse_table(CONTRACT.read_text(encoding="utf-8"))
 
 def test_table_covers_published_rows() -> None:
     assert [row.identifier for row in ROWS] == [f"S-{number:02}" for number in range(1, 20)]
-    assert {row.definition for row in ROWS} == DEFINITIONS.keys()
+    assert {row.definition for row in ROWS} == {
+        definition.definition_id
+        for definition in DEFINITIONS.values()
+        if definition.target_profile.profile_id != QUEUE_PROFILE.profile_id
+    }
 
 
 @pytest.mark.parametrize("row", ROWS, ids=[row.identifier for row in ROWS])
@@ -365,7 +370,7 @@ def test_truth_oracle_catches_duplicate_effects_from_naive_resends(mode: str) ->
     assert isinstance(resend, Delivered)
     assert json.loads(resend.body) == {"status": "applied"}
     assert world.target.real_state(DEVICE).version == 3
-    with pytest.raises(AssertionError, match="duplicate effects"):
+    with pytest.raises(AssertionError, match=r"^O-1: duplicate effects"):
         assert_truth(world, definition, result, requested)
 
 

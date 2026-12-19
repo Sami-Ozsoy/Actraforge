@@ -1,11 +1,11 @@
 # Simulated target
 
-Status: draft, revision 1 (2026-12-19, week 4; one independent review applied). Defines the in-memory
+Status: draft, revision 2 (2026-12-19, week 5; revision 1 2026-12-19, week 4, independently reviewed). Defines the in-memory
 fake device of Actraforge Lab,
 its wire interface, its ground truth, the adapter that turns its answers into evidence, two target
 profiles (with and without capabilities), four action definitions, and the expected results of the
-week 4 scenarios. Week 5 adds seeded faults, delayed and offline execution, false success, stale
-reads, command expiry and fencing to this target.
+week 4 scenarios. `SIMULATED_FAULTS.md` (week 5) adds seeded faults, late and offline execution, false
+success, stale reads, command expiry and fencing. Where it extends a rule, this document says so.
 
 The simulator is test equipment. It says nothing about how real devices behave; a profile written
 for it is true because the simulator is built to match it, and the tests check that it does.
@@ -36,6 +36,8 @@ whether it is packaged separately is still open.
 | `lab.simulator.truth` | `GroundTruth`, `TruthEntry`, `TruthKind` | standard library |
 | `lab.simulator.wire` | `Transport` protocol, `Delivered`, `TimedOut`: all that a caller sees of the network | standard library |
 | `lab.simulator.target` | `FakeDeviceTarget`, `DeviceFeatures` | `lab.simulator.*` |
+| `lab.simulator.schedule` | Future events of the simulated world (`SIMULATED_FAULTS.md` §2) | standard library |
+| `lab.simulator.plan` | `SimulationPlan`, `plan_from_seed` (`SIMULATED_FAULTS.md` §10) | `lab.simulator.transport` |
 | `lab.simulator.transport` | `SimulatedTransport`, `WriteFault` | `lab.simulator.*` |
 | `lab.simulator.world` | `SimulatedWorld`: builds clock, truth, target and transport; `drain()` (§5) | `lab.simulator.*` |
 | `lab.adapters.device` | `DeviceAdapter` (§6) | `actraforge.domain`, `lab.simulator.wire`, `lab.simulator.clock` |
@@ -90,7 +92,8 @@ Due reboots are completed, in order of their due time and then of acceptance, be
 handled, before the transport writes a truth entry, and before the ground truth is read. The truth
 entry carries the due time.
 
-**Order of checks for a write.** The first that fails decides the answer:
+**Order of checks for a write.** The first that fails decides the answer. `SIMULATED_FAULTS.md` §4 adds
+two checks after W-3.
 
 | # | Check | Answer code | Retained |
 | --- | --- | --- | --- |
@@ -138,7 +141,7 @@ return either:
 and `response_ms` (default 20) after. It never sends anything twice. `timeout_ms` must be at least
 `request_ms + response_ms`; other values are refused.
 
-Faults in week 4 apply to writes only. A fault plan lists one `WriteFault` per write in order; writes
+Faults apply to writes only. `SIMULATED_FAULTS.md` §3 and §5 add further faults. A fault plan lists one `WriteFault` per write in order; writes
 beyond the plan are delivered.
 
 | `WriteFault` | The target handles the request | The caller gets |
@@ -188,7 +191,7 @@ and a clock. It is the only place that knows the wire format on the caller's sid
 - `render(definition, resource_key, payload, operation_key)` gives the canonical rendering used for
   `target_request_hash` and for the request body. The device comes from the resource key, never from
   another payload field (`ACTION_CONTRACT.md` AC-35). The body carries the operation key iff the
-  profile declares `OPERATION_KEY_DEDUP`.
+  profile declares `OPERATION_KEY_DEDUP` or `operation_key_echo`.
 - `write(...)` sends one request, exactly once, and returns one evidence record.
 - `read_state`, `operation_status` and `effect_events` send one query and return the evidence records
   it gives (possibly none).
@@ -214,9 +217,10 @@ Mapping of answers to evidence (`EVIDENCE_MODEL.md` §3–§6):
   and that source is authoritative for the kind; otherwise `ADVISORY` with `UNAUTHENTICATED` or
   `NOT_AUTHORITATIVE`. A `TimedOut` write was answered by nobody, so its record is `ADVISORY` with
   `UNAUTHENTICATED`; it changes no axis, which is what "unknown" means.
-- **Time.** Every source is `LIVE` and states no timestamp: the window is `started_at … arrived_at`
+- **Time.** The sources of the full and bare profiles are `LIVE` and state no timestamp (others:
+  `SIMULATED_FAULTS.md` §7): the window is `started_at … arrived_at`
   (`EVIDENCE_MODEL.md` §6.1), or `started_at … ended_at` for `TimedOut`. The manual clock is runtime
-  time, and the target uses the same clock; clock offsets come in week 5.
+  time; the target's clock may have an offset (`SIMULATED_FAULTS.md` §4).
 - `content_hash` is computed over the received bytes, or over empty bytes for `TimedOut`.
 
 ## 7. Profiles and definitions
@@ -336,16 +340,9 @@ What the table shows:
 - **Table.** Every row of §9, parsed from this document.
 - **Truth oracle.** For every run, after a drain (§5) and from the ground truth only. The n-th
   `WRITE_SENT` belongs to the n-th attempt in send state `SENDING`.
-  - At most one effect, on the requested device and of the requested type.
-  - The number of `WRITE_SENT` entries equals the number of attempts in send state `SENDING` (no hidden
-    retry) and never exceeds the budget.
-  - An attempt `CONFIRMED_APPLIED` ⇒ an effect caused by a write of the same operation
-    (`EVIDENCE_MODEL.md` C-3). An attempt `CONFIRMED_NOT_APPLIED` ⇒ no effect with its `write_number`.
-  - `VERIFIED` of a `STATE` action ⇒ the real device has the requested configuration.
-  - `VERIFIED` of an `EFFECT` action, `ATTRIBUTED`, `APPLIED_GOAL_NOT_MET` or `APPLIED_UNVERIFIED` ⇒ an
-    effect exists whose `write_number` is that of a write the action sent and, where the effect carries
-    an operation key, it is that attempt's key.
-  - `ALREADY_SATISFIED` ⇒ no write was sent; `NOT_APPLIED` ⇒ no effect.
+  The clauses are listed in `SIMULATED_FAULTS.md` §9. An **own effect** is an effect whose `write_number`
+  is that of a write the action sent and, where the effect carries an operation key, it is that
+  attempt's key.
 - **Property test** (Hypothesis): the oracle holds for every definition, scenario, fault plan of up to
   four faults and both retry orders. A second run of the same input gives an equal result and trace.
 - **The oracle can fail.** Every clause of the oracle has a case that violates it. A naive caller that resends after a timeout causes two effects on the bare
@@ -366,7 +363,7 @@ What the table shows:
 
 ## 11. Open points
 
-- Seeded faults, delayed and offline execution, stale reads, false success, expiry, fencing, clock
-  offsets and push events: week 5.
+- ~~Seeded faults, delayed and offline execution, stale reads, false success, expiry, fencing, clock
+  offsets~~: `SIMULATED_FAULTS.md`. Push events: week 13.
 - Target-confirmed cancellation: week 17.
 - Whether `lab` becomes its own distribution: ADR pending.

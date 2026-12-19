@@ -1,5 +1,6 @@
-"""Version-one device profiles and their four action definitions."""
+"""Version-one device profiles and action definitions."""
 
+from dataclasses import replace
 from types import MappingProxyType
 
 from actraforge.domain import (
@@ -67,8 +68,41 @@ def _profile(*, full: bool) -> TargetProfile:
 
 FULL_PROFILE = _profile(full=True)
 BARE_PROFILE = _profile(full=False)
+QUEUE_PROFILE = replace(
+    FULL_PROFILE,
+    profile_id="lab.device_queue",
+    capabilities=frozenset(
+        {
+            TargetCapability.OPERATION_STATUS_QUERY,
+            TargetCapability.STATE_READ,
+            TargetCapability.EFFECT_EVENTS,
+            TargetCapability.COMMAND_EXPIRY,
+        }
+    ),
+    dedup_window_ms=None,
+    sources=(
+        replace(
+            FULL_PROFILE.sources[0],
+            source_id="hub",
+            state_versioned=False,
+            authoritative_for=frozenset(
+                {
+                    EvidenceKind.TARGET_RESPONSE,
+                    EvidenceKind.OPERATION_STATUS,
+                    EvidenceKind.EFFECT_EVENT,
+                }
+            ),
+        ),
+        replace(
+            FULL_PROFILE.sources[0],
+            source_id="shadow",
+            read_semantics=ReadSemantics.SNAPSHOT,
+            authoritative_for=frozenset({EvidenceKind.STATE_READ}),
+        ),
+    ),
+)
 PROFILES = MappingProxyType(
-    {profile.profile_id: profile for profile in (FULL_PROFILE, BARE_PROFILE)}
+    {profile.profile_id: profile for profile in (FULL_PROFILE, BARE_PROFILE, QUEUE_PROFILE)}
 )
 _DEVICE = ResourceTemplate("device", "/device")
 
@@ -98,7 +132,8 @@ def _definition(
     profile: TargetProfile, *, update: bool, retry: RetrySafety, budget: int
 ) -> ActionDefinition:
     full = profile is FULL_PROFILE
-    prefix = "device" if full else "device_bare"
+    queue = profile is QUEUE_PROFILE
+    prefix = "device" if full else profile.profile_id.removeprefix("lab.")
     operation = "update_config" if update else "reboot"
     return ActionDefinition(
         definition_id=f"{prefix}.{operation}",
@@ -120,8 +155,8 @@ def _definition(
         settle_ms=500,
         max_evidence_age_ms=60_000,
         max_dispatch_latency_ms=5000,
-        write_bumps_state_version=update and full,
-        command_expiry_ms=None,
+        write_bumps_state_version=update and (full or queue),
+        command_expiry_ms=4000 if queue else None,
     )
 
 
@@ -131,9 +166,18 @@ FULL_UPDATE = _definition(
 FULL_REBOOT = _definition(FULL_PROFILE, update=False, retry=RetrySafety.RECONCILE_FIRST, budget=2)
 BARE_UPDATE = _definition(BARE_PROFILE, update=True, retry=RetrySafety.RECONCILE_FIRST, budget=2)
 BARE_REBOOT = _definition(BARE_PROFILE, update=False, retry=RetrySafety.NEVER_RETRY, budget=1)
+QUEUE_UPDATE = _definition(QUEUE_PROFILE, update=True, retry=RetrySafety.RECONCILE_FIRST, budget=2)
+QUEUE_REBOOT = _definition(QUEUE_PROFILE, update=False, retry=RetrySafety.RECONCILE_FIRST, budget=2)
 DEFINITIONS = MappingProxyType(
     {
         definition.definition_id: definition
-        for definition in (FULL_UPDATE, FULL_REBOOT, BARE_UPDATE, BARE_REBOOT)
+        for definition in (
+            FULL_UPDATE,
+            FULL_REBOOT,
+            BARE_UPDATE,
+            BARE_REBOOT,
+            QUEUE_UPDATE,
+            QUEUE_REBOOT,
+        )
     }
 )

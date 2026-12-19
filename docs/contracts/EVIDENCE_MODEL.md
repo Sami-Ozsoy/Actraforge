@@ -567,6 +567,13 @@ After sealing, contradicting evidence only sets `post_close_dispute` (OUTCOME_SE
   conservative direction. Whether the first case becomes a contradiction that blocks writing and
   sealing is decided in week 13 together with `STATE_MACHINE.md` §13; the dispatch-guard protocol
   (`STATE_MACHINE.md` §3.3) is tested by the week 11 crash tests.
+- **The reference point can run away.** Every applied-evidence record moves the reference point (§6.2),
+  also one that only repeats what is already confirmed. A caller that asks for the operation status in
+  each round and then reads from a `SNAPSHOT` source whose lag exceeds its wait never gets a read that
+  counts, so the action is never verified. This is safe but not live. Found in the design of the week 5
+  lab, whose driver stops asking once a `STATE` action is confirmed applied (`SIMULATED_FAULTS.md` §7).
+  Whether the runtime does the same or the reference point uses only the earliest confirmation is
+  decided in week 13.
 - **Delivery-signal timing.** C-5 has no time condition: a key-correlated delivery signal observed
   before the latest resend's `intent_at` is credited to that resend. It changes only
   `DeliveryStatus`, never an outcome; week 13.
