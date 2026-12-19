@@ -325,7 +325,9 @@ ADR 0005 (`CLOSED` is final) and ADR 0004 (a released reservation is never taken
 
 - Evidence arriving after sealing still creates assessments (INV-D4). If the resolution derived
   from the new state would differ from the sealed one, the action gets a `post_close_dispute` flag
-  and an operator alert. The sealed resolution, the released reservation and the absence of further
+  and an operator alert. `STATE_MACHINE.md` §9 states the exact rule: it narrows "would differ" to
+  a new contradiction, a different terminal resolution, or a verification that contradicts an
+  operator attestation, so that reads merely going stale do not raise it. The sealed resolution, the released reservation and the absence of further
   writes are unchanged.
 - Reservation release on sealing: a plain release (ADR 0004 §4) for every terminal resolution
   except `CLOSED_BY_OPERATOR`; sealing as `CLOSED_BY_OPERATOR` from `QUARANTINED` is always a
@@ -424,6 +426,7 @@ separately. Tests required for the implementation:
 
 ## 9. Open points
 
-- How a `DISPUTED` action that is not sealed returns to `OPEN` or `IN_DOUBT` (new evidence under
-  stated conditions, or only an operator): `STATE_MACHINE.md` (week 3).
+- ~~How a `DISPUTED` action that is not sealed returns to `OPEN` or `IN_DOUBT`~~: decided in
+  `STATE_MACHINE.md` §6. In v0.1 it never does; the only exit is operator closure
+  (`CLOSED_BY_OPERATOR`).
 - Exact evidence kinds per capability and freshness bounds per target: week 13.

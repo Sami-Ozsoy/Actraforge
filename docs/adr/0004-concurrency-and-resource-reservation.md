@@ -76,6 +76,12 @@ Only after this transaction commits is the request sent. If any check fails, not
 the commit result is unknown, nothing is sent and the attempt counts as `UNKNOWN`
 (conservatively; the recovery table treats a recorded dispatch intent as possibly sent).
 
+*Refined by `STATE_MACHINE.md` §3.3 (2026-12-08):* between the intent and the send, the write
+activity commits a second conditional update that moves the attempt from `INTENT` to `SENDING`, and
+sends only after it commits. An abort is the competing update from `INTENT` to `ABORTED`, so an
+attempt recorded as aborted was never sent. This is what makes the recovery table's "aborted send
+is recorded durably before anything is sent" checkable.
+
 ### 6. Cancellation
 
 Cancellation is a conditional update on the same action row the pre-dispatch transaction checks.
