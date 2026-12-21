@@ -1,5 +1,6 @@
 """Independent scenario setup and truth assertions for lab tests."""
 
+from dataclasses import replace
 from enum import StrEnum
 from itertools import count
 
@@ -7,17 +8,26 @@ from actraforge.domain import (
     ActionDefinition,
     ActionKind,
     ActionResolution,
+    AssessmentBasis,
     AttemptOutcome,
     Attribution,
+    CanonicalValue,
     SendState,
     to_canonical,
 )
 from lab.adapters.device import DeviceAdapter
-from lab.scenarios.definitions import BARE_PROFILE, PROFILES
+from lab.scenarios.definitions import BARE_PROFILE, FULL_PROFILE, PROFILES, QUEUE_PROFILE
 from lab.scenarios.driver import ActionDriver, DriverResult
-from lab.simulator.target import BARE_FEATURES, FULL_FEATURES, DeviceConfig, DeviceState
+from lab.simulator.target import (
+    BARE_FEATURES,
+    FULL_FEATURES,
+    QUEUE_FEATURES,
+    DeviceConfig,
+    DeviceState,
+    TargetDefect,
+)
 from lab.simulator.transport import WriteFault
-from lab.simulator.truth import TruthKind
+from lab.simulator.truth import TruthEntry, TruthKind
 from lab.simulator.world import SimulatedWorld
 
 TENANT = "tenant-1"
@@ -35,39 +45,96 @@ class Scenario(StrEnum):
 
 
 def configure(
-    definition: ActionDefinition, scenario: Scenario, faults: tuple[WriteFault, ...]
+    definition: ActionDefinition,
+    scenario: Scenario,
+    faults: tuple[WriteFault, ...],
+    *,
+    late_arrival_ms: int = 3000,
+    clock_offset_ms: int = 0,
+    offline: tuple[int, int] | None = None,
+    defects: frozenset[TargetDefect] = frozenset(),
+    max_polls: int = 5,
+    request_ms: int = 20,
+    response_ms: int = 20,
+    snapshot_lag_ms: int | None = None,
 ) -> tuple[SimulatedWorld, ActionDriver, DeviceConfig | None]:
     """Build a fresh lab and return the independently specified goal configuration."""
     profile = PROFILES[definition.target_profile.profile_id]
     initial = (
         DeviceConfig("eco", 30) if scenario is Scenario.ALREADY else DeviceConfig("normal", 60)
     )
+    features = {
+        BARE_PROFILE.profile_id: BARE_FEATURES,
+        FULL_PROFILE.profile_id: FULL_FEATURES,
+        QUEUE_PROFILE.profile_id: QUEUE_FEATURES,
+    }[profile.profile_id]
+    if snapshot_lag_ms is not None:
+        features = replace(features, snapshot_lag_ms=snapshot_lag_ms)
+    start = 10000 if features.offline_queue else 0
     world = SimulatedWorld(
-        BARE_FEATURES if profile is BARE_PROFILE else FULL_FEATURES,
+        features,
         {CREDENTIAL: TENANT},
         (DeviceState(TENANT, DEVICE, initial),),
         faults,
+        request_ms=request_ms,
+        response_ms=response_ms,
+        start_ms=start,
+        late_arrival_ms=late_arrival_ms,
+        clock_offset_ms=clock_offset_ms,
+        defects=defects,
     )
+    if features.offline_queue and offline is not None:
+        delay, length = offline
+        world.schedule_offline(DEVICE, start + delay, start + delay + length)
     adapter = DeviceAdapter(TENANT, CREDENTIAL, profile, world.transport, world.clock)
     requested = (
         None
         if scenario is Scenario.REBOOT
         else DeviceConfig("eco", 3601 if scenario is Scenario.UNSUPPORTED else 30)
     )
-    return world, ActionDriver(adapter, count(1)), requested
+    return world, ActionDriver(adapter, count(1), max_polls=max_polls), requested
 
 
-def run_scenario(
-    definition: ActionDefinition, scenario: Scenario, faults: tuple[WriteFault, ...], retry: bool
-) -> tuple[SimulatedWorld, DriverResult, DeviceConfig | None]:
-    """Run a fresh world with the scenario's independently constructed payload."""
-    world, driver, requested = configure(definition, scenario, faults)
+def scenario_payload(requested: DeviceConfig | None) -> CanonicalValue:
+    """Build the scenario payload independently of the adapter."""
     payload: dict[str, object] = {"device": DEVICE}
     if requested is not None:
         payload["config"] = {"mode": requested.mode, "interval_s": requested.interval_s}
+    return to_canonical(payload)
+
+
+def run_scenario(
+    definition: ActionDefinition,
+    scenario: Scenario,
+    faults: tuple[WriteFault, ...],
+    retry: bool,
+    *,
+    late_arrival_ms: int = 3000,
+    clock_offset_ms: int = 0,
+    offline: tuple[int, int] | None = None,
+    defects: frozenset[TargetDefect] = frozenset(),
+    max_polls: int = 5,
+    request_ms: int = 20,
+    response_ms: int = 20,
+    snapshot_lag_ms: int | None = None,
+) -> tuple[SimulatedWorld, DriverResult, DeviceConfig | None]:
+    """Run a fresh world with the scenario's independently constructed payload."""
+    world, driver, requested = configure(
+        definition,
+        scenario,
+        faults,
+        late_arrival_ms=late_arrival_ms,
+        clock_offset_ms=clock_offset_ms,
+        offline=offline,
+        defects=defects,
+        max_polls=max_polls,
+        request_ms=request_ms,
+        response_ms=response_ms,
+        snapshot_lag_ms=snapshot_lag_ms,
+    )
     return (
         world,
-        driver.run(definition, to_canonical(payload), retry_before_reconcile=retry),
+        driver.run(definition, scenario_payload(requested), retry_before_reconcile=retry),
         requested,
     )
 
@@ -77,25 +144,27 @@ def assert_truth(
     definition: ActionDefinition,
     result: DriverResult,
     requested: DeviceConfig | None,
+    *,
+    partial: bool = False,
 ) -> None:
-    """Check §10 using actual target outcomes and the caller's final report."""
-    world.drain()
+    """Check §9 at the end, or its prefix invariants midway through a run."""
+    if not partial:
+        world.drain()
     trace = world.truth.snapshot()
     sends = [entry for entry in trace if entry.kind is TruthKind.WRITE_SENT]
     effects = [entry for entry in trace if entry.kind is TruthKind.EFFECT_APPLIED]
-    assert len(effects) <= 1, "duplicate effects"
+    assert len({effect.write_number for effect in effects}) <= 1, (
+        "O-1: duplicate effects from different writes"
+    )
+    state_action = definition.action_kind is ActionKind.STATE
+    if not partial:
+        _assert_effects(world, effects, trace, state_action)
     sending = [attempt for attempt in result.state.attempts if attempt.send is SendState.SENDING]
-    assert len(sends) == len(sending), "wire sends disagree with SENDING attempts"
-    assert len(sends) <= definition.attempt_budget, "wire sends exceed the attempt budget"
+    assert len(sends) == len(sending), "O-3: wire sends disagree with SENDING attempts"
+    assert len(sends) <= definition.attempt_budget, "O-3: wire sends exceed the attempt budget"
     by_write_number = {
         sent.write_number: attempt for sent, attempt in zip(sends, sending, strict=True)
     }
-    state_action = definition.action_kind is ActionKind.STATE
-    effect_type = "device.config_updated" if state_action else "device.rebooted"
-    for effect in effects:
-        assert (effect.tenant_id, effect.device_id) == (TENANT, DEVICE), "effect on wrong device"
-        assert effect.detail == effect_type, "wrong effect type"
-
     own_effects = {
         effect.write_number: effect.operation_key
         for effect in effects
@@ -106,27 +175,77 @@ def assert_truth(
         )
     }
     for write_number, attempt in by_write_number.items():
-        outcome = attempt.assessment.outcome
-        if outcome is AttemptOutcome.CONFIRMED_APPLIED:
+        if attempt.assessment.outcome is AttemptOutcome.CONFIRMED_APPLIED:
             # EVIDENCE_MODEL C-3 confirms every sent attempt of a deduplicated operation.
             assert (
                 write_number in own_effects or attempt.record.operation_key in own_effects.values()
-            ), "CONFIRMED_APPLIED without an effect for the attempt's operation"
-        if outcome is AttemptOutcome.CONFIRMED_NOT_APPLIED:
+            ), "O-4: CONFIRMED_APPLIED without an effect for the attempt's operation"
+    for write_number, attempt in by_write_number.items():
+        if attempt.assessment.outcome is AttemptOutcome.CONFIRMED_NOT_APPLIED:
             assert all(effect.write_number != write_number for effect in effects), (
-                "CONFIRMED_NOT_APPLIED for a write that caused an effect"
+                "O-5: CONFIRMED_NOT_APPLIED for a write that caused an effect"
             )
 
+    if not partial:
+        _assert_goal(
+            world, result, requested, state_action, bool(sends), bool(effects), bool(own_effects)
+        )
+    if not world.defects and not world.false_success_used:
+        assert result.resolution is not ActionResolution.DISPUTED, "O-10: disputed resolution"
+        assert all(
+            attempt.assessment.basis is not AssessmentBasis.CONFLICTING_EVIDENCE
+            for attempt in result.state.attempts
+        ), "O-10: conflicting evidence for an attempt"
+
+
+def _assert_goal(
+    world: SimulatedWorld,
+    result: DriverResult,
+    requested: DeviceConfig | None,
+    state_action: bool,
+    sent: bool,
+    applied: bool,
+    own_effect: bool,
+) -> None:
     if result.resolution is ActionResolution.VERIFIED and state_action:
-        assert world.target.real_state(DEVICE).config == requested, "verified configuration differs"
-    if result.resolution is ActionResolution.ALREADY_SATISFIED:
-        assert not sends, "ALREADY_SATISFIED after sending a write"
-    if result.resolution is ActionResolution.NOT_APPLIED:
-        assert not effects, "NOT_APPLIED despite an actual effect"
+        assert world.target.real_state(DEVICE).config == requested, (
+            "O-6: verified configuration differs"
+        )
     if (
         result.attribution is Attribution.ATTRIBUTED
         or (result.resolution is ActionResolution.VERIFIED and not state_action)
         or result.resolution
         in (ActionResolution.APPLIED_GOAL_NOT_MET, ActionResolution.APPLIED_UNVERIFIED)
     ):
-        assert own_effects, "no matching effect came from a write of this action"
+        assert own_effect, "O-7: no matching effect came from a write of this action"
+    if result.resolution is ActionResolution.ALREADY_SATISFIED:
+        assert not sent, "O-8: ALREADY_SATISFIED after sending a write"
+    if result.resolution is ActionResolution.NOT_APPLIED:
+        assert not applied, "O-8: NOT_APPLIED despite an actual effect"
+    if result.resolution is ActionResolution.APPLIED_GOAL_NOT_MET and state_action:
+        assert world.target.real_state(DEVICE).config != requested, (
+            "O-9: APPLIED_GOAL_NOT_MET but the device has the requested configuration"
+        )
+
+
+def _assert_effects(
+    world: SimulatedWorld,
+    effects: list[TruthEntry],
+    trace: tuple[TruthEntry, ...],
+    state_action: bool,
+) -> None:
+    if len(effects) > 1:
+        assert any(
+            entry.kind is TruthKind.REQUEST_DUPLICATED
+            and entry.write_number == effects[0].write_number
+            for entry in trace
+        ), "O-2: multiple effects without a duplicated request"
+        assert (
+            world.features.dedup_window_ms is None or TargetDefect.DEDUP_IGNORED in world.defects
+        ), "O-2: multiple effects despite working deduplication"
+    effect_type = "device.config_updated" if state_action else "device.rebooted"
+    for effect in effects:
+        assert (effect.tenant_id, effect.device_id) == (TENANT, DEVICE), (
+            "O-2: effect on wrong device"
+        )
+        assert effect.detail == effect_type, "O-2: wrong effect type"

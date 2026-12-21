@@ -1,5 +1,6 @@
 """Check wire mappings, trust, and canonical rendering at the adapter boundary."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
@@ -31,6 +32,8 @@ from lab.scenarios.definitions import (
     FULL_PROFILE,
     FULL_REBOOT,
     FULL_UPDATE,
+    QUEUE_PROFILE,
+    QUEUE_UPDATE,
 )
 from lab.simulator.clock import ManualClock
 from lab.simulator.wire import Delivered, TimedOut
@@ -328,3 +331,130 @@ def test_write_refuses_a_rendering_that_does_not_match_the_intent() -> None:
     with pytest.raises(ValueError, match="must match the recorded intent"):
         adapter.write(FULL_REBOOT, replace(RESOURCE, resource_id="Decoy"), payload, attempt)
     assert transport.writes == ()
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "timestamp", "earliest", "latest", "inconsistent"),
+    [
+        (False, None, 1000, 1040, False),
+        (False, 930, 1000, 1030, False),
+        (False, 1110, 1010, 1040, False),
+        (True, 800, 700, 900, False),
+        (True, 1100, 1000, 1040, False),
+        (True, None, None, 1040, False),
+        (False, 899, 1000, 1040, True),
+        (False, 1141, 1000, 1040, True),
+        (True, 1141, None, 1040, True),
+    ],
+)
+def test_query_observation_windows_follow_evidence_model_6_1(
+    snapshot: bool,
+    timestamp: int | None,
+    earliest: int | None,
+    latest: int,
+    inconsistent: bool,
+) -> None:
+    adapter, transport = _adapter(None)
+    profile = QUEUE_PROFILE if snapshot else FULL_PROFILE
+    adapter = replace(adapter, profile=profile)
+    fields = b"" if timestamp is None else f',"observed_at":{timestamp}'.encode()
+    body = b'{"status":"ok","config":{},"boot_count":0,"version":7' + fields + b"}"
+    transport.response = Delivered(body, 1000, 1040, "lab.device")
+    (record,) = adapter.read_state(RESOURCE, ACTION)
+    assert record.observed == ObservationWindow(earliest, latest)
+    assert record.received_at == 1040
+    assert record.source == EvidenceSource(
+        "shadow" if snapshot else "device", ChannelKind.TARGET_QUERY, True
+    )
+    assert record.state_version == 7
+    assert record.trust is (TrustLevel.ADVISORY if inconsistent else TrustLevel.TRUSTED)
+    assert record.advisory_reasons == (
+        {AdvisoryReason.CLOCK_INCONSISTENT} if inconsistent else set()
+    )
+    assert record.content_hash == content_hash("application/json", sha256(body).hexdigest())
+
+
+@pytest.mark.parametrize("timestamp", [b"null", b"true", b"1.0", b'"1000"'])
+def test_noninteger_query_timestamp_makes_the_answer_unreadable(timestamp: bytes) -> None:
+    adapter, transport = _adapter(None)
+    queries: tuple[tuple[bytes, Callable[[], tuple[EvidenceRecord, ...]]], ...] = (
+        (
+            b'{"status":"ok","config":{},"boot_count":0,"version":1',
+            lambda: adapter.read_state(RESOURCE, ACTION),
+        ),
+        (
+            b'{"status":"applied","operation_key":"operation-1"',
+            lambda: adapter.operation_status(RESOURCE, KEY, ACTION),
+        ),
+        (
+            b'{"status":"ok","events":[{"operation_key":"operation-1","effect_type":"device.rebooted"}]',
+            lambda: adapter.effect_events(RESOURCE, KEY, ACTION),
+        ),
+    )
+    for body, query in queries:
+        transport.response = Delivered(
+            body + b',"observed_at":' + timestamp + b"}", 10, 50, "lab.device"
+        )
+        assert query() == ()
+
+
+def test_queue_status_and_events_use_the_hub_and_apply_live_timestamps() -> None:
+    adapter, transport = _adapter(None)
+    adapter = replace(adapter, profile=QUEUE_PROFILE)
+    transport.response = Delivered(
+        b'{"status":"never_executed","operation_key":"operation-1","observed_at":930}',
+        1000,
+        1040,
+        "lab.device",
+    )
+    (status,) = adapter.operation_status(RESOURCE, KEY, ACTION)
+    assert status.assertion is EvidenceAssertion.NEVER_EXECUTED
+    assert status.correlation == Correlation(CorrelationKind.OPERATION_KEY, KEY)
+    transport.response = Delivered(
+        b'{"status":"ok","events":[{"operation_key":"operation-1","effect_type":"device.rebooted"}],'
+        b'"observed_at":930}',
+        1000,
+        1040,
+        "lab.device",
+    )
+    (event,) = adapter.effect_events(RESOURCE, KEY, ACTION)
+    for record in (status, event):
+        assert record.source == EvidenceSource("hub", ChannelKind.TARGET_QUERY, True)
+        assert record.observed == ObservationWindow(1000, 1030)
+        assert record.trust is TrustLevel.TRUSTED
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b'{"status":"queued","observed_at":0}', EvidenceAssertion.QUEUED),
+        (b'{"status":"rejected","code":"EXPIRED"}', EvidenceAssertion.REJECTED_OTHER),
+        (b'{"status":"rejected","code":"STALE_FENCE"}', EvidenceAssertion.REJECTED_OTHER),
+    ],
+)
+def test_queue_write_renders_key_and_expiry_and_uses_the_hub(
+    body: bytes,
+    expected: EvidenceAssertion,
+) -> None:
+    adapter, transport = _adapter(body)
+    adapter = replace(adapter, profile=QUEUE_PROFILE)
+    payload = to_canonical({"config": {"mode": "eco", "interval_s": 30}})
+    rendering = adapter.render(QUEUE_UPDATE, RESOURCE, payload, KEY, 4010)
+    assert canonical_bytes(rendering) == (
+        b'{"config":{"interval_s":30,"mode":"eco"},"device":"Actual","expires_at":4010,'
+        b'"operation":"update_config","operation_key":"operation-1"}'
+    )
+    digest = target_request_hash(
+        QUEUE_PROFILE.adapter_id, QUEUE_PROFILE.adapter_version, KEY, rendering
+    )
+    record = adapter.write(
+        QUEUE_UPDATE,
+        RESOURCE,
+        payload,
+        AttemptRecord(ATTEMPT_ID, ACTION, 1, KEY, 10, 4010, digest),
+    )
+    assert transport.writes == (("credential", canonical_bytes(rendering)),)
+    assert record.assertion is expected
+    assert record.source == EvidenceSource("hub", ChannelKind.TARGET_EXCHANGE, True)
+    assert record.trust is TrustLevel.TRUSTED
+    assert record.observed == ObservationWindow(10, 50)

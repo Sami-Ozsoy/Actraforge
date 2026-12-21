@@ -7,20 +7,24 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from actraforge.domain import ActionKind, ActionResolution
-from lab.scenarios.definitions import DEFINITIONS
+from lab.scenarios.definitions import DEFINITIONS, QUEUE_PROFILE
 from lab.simulator.transport import WriteFault
 from lab_support import DEVICE, Scenario, assert_truth, run_scenario
 
 SCENARIOS = [
     (definition.definition_id, scenario, retry)
     for definition in DEFINITIONS.values()
+    if definition.target_profile.profile_id != QUEUE_PROFILE.profile_id
     for scenario in Scenario
     if (scenario is Scenario.REBOOT) == (definition.action_kind is ActionKind.EFFECT)
     for retry in (False, True)
 ]
 
 
-FAULT_PLANS = tuple(plan for length in range(5) for plan in product(WriteFault, repeat=length))
+WEEK_FOUR_FAULTS = (WriteFault.NONE, WriteFault.LOSE_REQUEST, WriteFault.LOSE_RESPONSE)
+FAULT_PLANS = tuple(
+    plan for length in range(5) for plan in product(WEEK_FOUR_FAULTS, repeat=length)
+)
 
 
 @pytest.mark.parametrize(("definition_id", "scenario", "retry"), SCENARIOS)

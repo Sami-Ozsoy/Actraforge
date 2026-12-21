@@ -1,9 +1,10 @@
 # Invariants
 
-Status: draft, revision 5 (2026-12-19, week 4; revision 4 2026-12-08, revision 3 2026-12-08, revision 2 2026-12-07,
+Status: draft, revision 6 (2026-12-19, week 5; revision 5 2026-12-19, week 4; revision 4 2026-12-08, revision 3 2026-12-08, revision 2 2026-12-07,
 revision 1 2026-11-25). Revision 4 maps the invariants to the week 3 evidence evaluation and state
 machine tests (`EVIDENCE_MODEL.md` §7, `STATE_MACHINE.md` §11). Revision 5 maps the Lab invariants to
-the week 4 simulated target (`SIMULATED_TARGET.md`).
+the week 4 simulated target (`SIMULATED_TARGET.md`). Revision 6 adds the week 5 fault runs
+(`SIMULATED_FAULTS.md`).
 Revision 2 aligns INV-07 and INV-11 with ADR 0005 and ADR 0003. Revision 3 maps the invariants to
 the week 2 contract tests and gives the intent, delivery and attribution invariants the same
 fields as the core ones. Derived from `Actraforge_ROADMAP.md` §2
@@ -103,7 +104,8 @@ Lab signal: duplicate effects, unsafe retries. Status: partial (core enforced).
 Each write attempt causes at most one request to reach the target. Temporal write activities have
 maximum attempts 1; HTTP/SDK client retries are disabled on write paths.
 Source §3. Layer runtime. Enforced by write-client factory and activity options (weeks 9, 11).
-Checked by planned (week 11); Lab counter of target-received requests per attempt (week 5, 22).
+Checked by planned (week 11); the lab counts the requests that leave the caller and compares them with
+the attempts (`SIMULATED_FAULTS.md` O-3, lab driver only); per-attempt metric planned (week 22).
 Lab signal: requests per attempt > 1. Status: planned.
 
 **INV-07 — One executing workflow per action, ever.**
@@ -290,8 +292,10 @@ unresolved attempt the resolution is never `VERIFIED` and never terminal except
 Layer core. Checked by `tests/unit/test_outcome_contract.py` (an `EXPIRED` delivery gives
 `CONFIRMED_NOT_APPLIED` only with basis `TRUSTED_EVIDENCE`) and `tests/unit/test_action_contract.py`
 (AC-46, AC-47 expiry deadline boundaries with clock skew); expiry evidence (AA-6: deadline passed
-and effect-absent evidence after it; never from an `EXPIRED` signal alone) by `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py`; runtime planned
-(week 17). Status: partial (core enforced).
+and effect-absent evidence after it; never from an `EXPIRED` signal alone) by `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py`; against a
+simulated target with expiry, offline periods, late requests and clock offset by
+`tests/unit/test_lab_fault_table.py` (F-03, F-07, F-09 … F-11), `tests/property/test_lab_fault_plans.py` and
+`tests/property/test_lab_stateful.py`; runtime planned (week 17). Status: partial (core enforced).
 
 **INV-D4 — Late effects become new assessments.** An effect or evidence arriving after resolution
 creates a new (possibly disputed) assessment (INV-03); it is never dropped and never rewrites history.
@@ -330,13 +334,14 @@ Layer core + runtime. Checked by `tests/unit/test_outcome_contract.py` (a verifi
 
 **INV-L2 — Independent ground truth.** Lab evaluators compute metrics from simulator ground truth,
 never from runtime records or runtime-reported outcomes. The simulator imports nothing from
-`actraforge`. Checked by `tests/unit/test_lab_imports.py` (SL-2) and, for the week 4 scenarios, by the
-truth oracle in `tests/lab_support.py`; evaluators planned (week 22). Status: partial.
+`actraforge`. Checked by `tests/unit/test_lab_imports.py` (SL-2) and, for the week 4 and 5 runs, by the
+truth oracle in `tests/lab_support.py` (`SIMULATED_FAULTS.md` §9); evaluators planned (week 22). Status: partial.
 
 **INV-L3 — Reproducibility.** The same seed, scenario, versions and configuration produce the same
 trace and metrics; every published result includes them. Checked by
-`tests/property/test_lab_properties.py` (equal results and traces on a second run) and SL-4 (no clock,
-randomness or threads); seeds planned (week 5), metrics planned (week 22). Status: partial.
+`tests/property/test_lab_properties.py` and `tests/property/test_lab_fault_plans.py` (equal results and
+traces on a second run), `tests/unit/test_lab_plan.py` (known seed values, a stored failing trace compared
+byte by byte) and SL-4 (no clock, randomness or threads); metrics planned (week 22). Status: partial.
 
 ## 6. Coverage summary
 

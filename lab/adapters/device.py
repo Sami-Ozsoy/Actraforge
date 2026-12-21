@@ -26,7 +26,9 @@ from actraforge.domain import (
     EvidenceSource,
     Missing,
     ObservationWindow,
+    ReadSemantics,
     ResourceKey,
+    SourceDeclaration,
     StateValue,
     TargetCapability,
     TargetProfile,
@@ -45,6 +47,7 @@ _STATUS_ASSERTIONS = {
     "applied": EvidenceAssertion.APPLIED,
     "pending": EvidenceAssertion.PENDING,
     "not_found": EvidenceAssertion.NOT_FOUND,
+    "never_executed": EvidenceAssertion.NEVER_EXECUTED,
 }
 _DUPLICATE_MEMBER = object()
 
@@ -81,6 +84,14 @@ def _decode(body: bytes) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
+def _decode_observation(body: bytes) -> tuple[dict[str, object], int | None]:
+    answer = _decode(body)
+    observed = answer.get("observed_at")
+    if "observed_at" in answer and type(observed) is not int:
+        return {}, None
+    return answer, cast(int | None, observed)
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceAdapter:
     """Interpret device exchanges within one tenant and target profile."""
@@ -102,6 +113,7 @@ class DeviceAdapter:
         resource_key: ResourceKey,
         payload: CanonicalValue,
         operation_key: str,
+        expires_at: int | None = None,
     ) -> CanonicalObject:
         """Render the wire body using the resource key as the device address."""
         self._check_resource(resource_key)
@@ -115,9 +127,20 @@ class DeviceAdapter:
             if config is MISSING:
                 raise ValueError("Update payload is missing its configuration")
             fields.append(("config", config))
-        if TargetCapability.OPERATION_KEY_DEDUP in self.profile.capabilities:
+        if (
+            TargetCapability.OPERATION_KEY_DEDUP in self.profile.capabilities
+            or self.profile.operation_key_echo
+        ):
             fields.append(("operation_key", operation_key))
+        if expires_at is not None:
+            fields.append(("expires_at", expires_at))
         return canonical_object(fields)
+
+    def _source(self, kind: EvidenceKind) -> SourceDeclaration:
+        return next(
+            (source for source in self.profile.sources if kind in source.authoritative_for),
+            self.profile.sources[0],
+        )
 
     def _record(
         self,
@@ -130,8 +153,9 @@ class DeviceAdapter:
         state: StateValue | Missing = MISSING,
         state_version: int | None = None,
         effect_type: str | None = None,
+        observed_at: int | None = None,
     ) -> EvidenceRecord:
-        source = self.profile.sources[0]
+        source = self._source(kind)
         authenticated = (
             isinstance(exchange, Delivered) and exchange.peer_endpoint == source.endpoint
         )
@@ -149,6 +173,18 @@ class DeviceAdapter:
             if kind is EvidenceKind.TARGET_RESPONSE
             else ChannelKind.TARGET_QUERY
         )
+        live = channel is ChannelKind.TARGET_EXCHANGE or source.read_semantics is ReadSemantics.LIVE
+        observed = ObservationWindow(exchange.started_at if live else None, received)
+        if channel is ChannelKind.TARGET_QUERY and observed_at is not None:
+            skew = self.profile.max_clock_skew_ms
+            earliest = observed_at - skew
+            if live:
+                earliest = max(exchange.started_at, earliest)
+            latest = min(received, observed_at + skew)
+            if earliest > latest:
+                reasons.add(AdvisoryReason.CLOCK_INCONSISTENT)
+            else:
+                observed = ObservationWindow(earliest, latest)
         return EvidenceRecord(
             evidence_id=f"evidence-{next(self._evidence_ids)}",
             source_event_id=None,
@@ -163,7 +199,7 @@ class DeviceAdapter:
             state=state,
             state_version=state_version,
             effect_type=effect_type,
-            observed=ObservationWindow(exchange.started_at, received),
+            observed=observed,
             received_at=received,
             content_hash=content_hash("application/json", sha256(body).hexdigest()),
             content_ref="redacted",
@@ -174,18 +210,22 @@ class DeviceAdapter:
     ) -> EvidenceAssertion:
         if isinstance(exchange, TimedOut):
             return EvidenceAssertion.NO_USABLE_RESPONSE
-        answer = _decode(exchange.body)
+        answer, _ = _decode_observation(exchange.body)
         status, code = answer.get("status"), answer.get("code")
         if status == "applied" and "APPLIED" in definition.applied_response_classes:
             return EvidenceAssertion.APPLIED
         if status in ("applied", "accepted"):
             return EvidenceAssertion.ACCEPTED
+        if status == "queued":
+            return EvidenceAssertion.QUEUED
         if status != "rejected" or not isinstance(code, str) or not code or code == "KEY_CONFLICT":
             return EvidenceAssertion.NO_USABLE_RESPONSE
+        if code in ("EXPIRED", "STALE_FENCE"):
+            return EvidenceAssertion.REJECTED_OTHER
         if (
             code in definition.definitive_rejection_codes
             and TargetCapability.DEFINITIVE_REJECTION in self.profile.capabilities
-            and exchange.peer_endpoint == self.profile.sources[0].endpoint
+            and exchange.peer_endpoint == self._source(EvidenceKind.TARGET_RESPONSE).endpoint
         ):
             return EvidenceAssertion.REJECTED_DEFINITIVE
         return EvidenceAssertion.REJECTED_OTHER
@@ -198,7 +238,9 @@ class DeviceAdapter:
         attempt: AttemptRecord,
     ) -> EvidenceRecord:
         """Send the recorded rendering once and return request-bound evidence."""
-        rendering = self.render(definition, resource, payload, attempt.operation_key)
+        rendering = self.render(
+            definition, resource, payload, attempt.operation_key, attempt.expires_at
+        )
         digest = target_request_hash(
             self.profile.adapter_id, self.profile.adapter_version, attempt.operation_key, rendering
         )
@@ -227,11 +269,11 @@ class DeviceAdapter:
         exchange = self._query("read_state", resource)
         if isinstance(exchange, TimedOut):
             return ()
-        answer = _decode(exchange.body)
+        answer, observed_at = _decode_observation(exchange.body)
         if answer.get("status") != "ok" or not {"config", "boot_count"} <= answer.keys():
             return ()
         version = None
-        if self.profile.sources[0].state_versioned:
+        if self._source(EvidenceKind.STATE_READ).state_versioned:
             reported_version = answer.get("version")
             if type(reported_version) is not int or reported_version < 0:
                 return ()
@@ -249,6 +291,7 @@ class DeviceAdapter:
                 action_id,
                 state=state,
                 state_version=version,
+                observed_at=observed_at,
             ),
         )
 
@@ -259,7 +302,7 @@ class DeviceAdapter:
         exchange = self._query("operation_status", resource, key)
         if isinstance(exchange, TimedOut):
             return ()
-        answer = _decode(exchange.body)
+        answer, observed_at = _decode_observation(exchange.body)
         status, reported_key = answer.get("status"), answer.get("operation_key")
         if not isinstance(status, str) or status not in _STATUS_ASSERTIONS:
             return ()
@@ -279,6 +322,7 @@ class DeviceAdapter:
                 correlation,
                 linked_action,
                 assertion=_STATUS_ASSERTIONS[status],
+                observed_at=observed_at,
             ),
         )
 
@@ -289,7 +333,7 @@ class DeviceAdapter:
         exchange = self._query("effect_events", resource, key)
         if isinstance(exchange, TimedOut):
             return ()
-        answer = _decode(exchange.body)
+        answer, observed_at = _decode_observation(exchange.body)
         events = answer.get("events")
         if answer.get("status") != "ok" or not isinstance(events, list):
             return ()
@@ -314,6 +358,7 @@ class DeviceAdapter:
                 action_id if operation_key == key else None,
                 assertion=EvidenceAssertion.EFFECT_OCCURRED,
                 effect_type=effect_type,
+                observed_at=observed_at,
             )
             for effect_type, operation_key in effects
         )

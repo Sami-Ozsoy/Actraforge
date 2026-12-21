@@ -16,7 +16,7 @@ Actraforge is an open-source runtime and test lab for external actions taken by 
 
 Neither component needs an LLM to be correct.
 
-> **Status: pre-alpha, week 4; v0.1 is planned for week 24.** Nothing here is usable
+> **Status: pre-alpha, week 5; v0.1 is planned for week 24.** Nothing here is usable
 > yet. No release, benchmark result or production readiness is claimed.
 
 ## Core rules (excerpt)
