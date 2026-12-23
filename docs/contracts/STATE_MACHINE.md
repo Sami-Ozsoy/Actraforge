@@ -1,10 +1,15 @@
 # State machine
 
-Status: draft, revision 1 (2026-12-08, week 3); two independent review rounds of the draft and one of
+Status: draft, revision 3 (2026-12-22, week 6: the context computes its hashes once, §4); revision 2 (2026-12-22, week 6; revision 1 2026-12-08, week 3); two independent review rounds of the draft and one of
 the implementation applied, aligned with EVIDENCE_MODEL rev 4. Defines the state of one
 action as a single value, the commands that change it, the guard of every command, the reason codes,
 sealing, cancellation, operator review, and the observation-only lifecycle event contract.
 Implemented by `actraforge.domain.state_machine` (week 3) as pure functions (ADR 0006).
+
+Revision 2 (2026-12-22, week 6): the "resend that can never start" open point is closed. G-W now
+includes `OUTCOME_SEMANTICS.md` §5.2 condition 6, so a same-key intent is refused when send-start
+guard 7 would refuse it on the same evaluation (new check ST-17). Guard 7 stays as the check on
+evidence that arrives between the intent and the send start.
 
 This contract combines rules that are already decided elsewhere:
 - lifecycle and run claim (ADR 0005);
@@ -294,7 +299,9 @@ It returns the initial state and the `ACTION_ADMITTED` event. The initial state 
 - every flag false, `attestation = NONE`, nothing sealed;
 - the three hashes of the definition, the profile and the payload.
 
-`admit` raises `StateMachineError` unless every EVIDENCE_MODEL §7 "Valid input" rule that depends
+Inputs of the wrong type or with an invalid canonical representation are refused by the
+constructors first (`TypeError`, `CanonicalValueError`; revision 3 note). Otherwise `admit` raises
+`StateMachineError` unless every EVIDENCE_MODEL §7 "Valid input" rule that depends
 only on the definition, the profile and the payload holds:
 - the definition references the profile (`ACTION_CONTRACT.md` AC-5) and `validate_definition`
   reports no violation;
@@ -371,6 +378,10 @@ Guards are checked in the order listed; the first that fails decides the result.
 Every command first checks **G-D**: the context's definition, profile and payload hash to the state's
 `definition_hash`, `profile_hash` and `payload_hash`. Otherwise it is refused with
 `DEFINITION_MISMATCH`. Then it checks **G-V** (§4), then the §4.1 availability.
+The context computes the three hashes once, when it is constructed, from its own definition, profile
+and payload; they are derived values, not inputs, so a caller cannot supply them. G-D compares those
+(revision 3: hashing on every command dominated the cost of `RUN_LOOP.md`'s probing). Since the
+context is immutable, the result is the same as hashing on every check.
 
 Every command that would be applied checks last **G-S**: the resulting state satisfies §2.1, SM-13
 included, at the context. Otherwise it is refused with `RESULT_STATE_INVALID` (for
@@ -456,7 +467,7 @@ the action may record it.
 | G-J | `rejection` absent. | `REJECTION_RECORDED` |
 | G-I | No attempt is in `INTENT`. An unsent attempt must be started or aborted first. | `INTENT_OUTSTANDING` |
 | G-E | E is current (§5.2). | `EVALUATION_NOT_CURRENT` |
-| G-W | `write_permitted(axes_of(state, context))` (OUTCOME_SEMANTICS §5.2). | `WRITE_NOT_PERMITTED` |
+| G-W | `write_permitted(axes_of(state, context))` (OUTCOME_SEMANTICS §5.2, conditions 1–6). | `WRITE_NOT_PERMITTED` |
 | G-A | `attempt.action_id = state.action_id`; `attempt.attempt_id` differs from every existing attempt's; `attempt.attempt_number` = number of existing attempts + 1; `attempt.intent_at = context.runtime_time`. | `ATTEMPT_MISMATCH` |
 | G-T | `context.runtime_time` ≥ the `intent_at` of every existing attempt. (The evaluation's valid-input rule `intent_at ≤ now` already refuses such a context at G-E, with `EVALUATION_INPUT_INVALID`; G-T stays as a second check.) | `CLOCK_REGRESSION` |
 | G-K | Operation key rule, below. | `OPERATION_KEY_REUSED` (new operation, key reused), `ATTEMPT_MISMATCH` (new operation, wrong `expires_at`) or `RETRY_MUST_REUSE_OPERATION` (resend) |
@@ -508,7 +519,10 @@ code. Nothing is sent yet.
    - `verification` is not `VERIFIED` or `ALREADY_SATISFIED` (the goal already holds).
 
    Because of guard 6 these are checks on E, not only on what was recorded earlier. The worker then
-   records the abort, and the action is sealed from the evidence.
+   records the abort, and the action is sealed from the evidence. Every item here is also a G-W
+   stop (OUTCOME_SEMANTICS §5.2 conditions 1, 3, 4 and 6), so guard 7 refuses only when the
+   evidence changed after the intent. The next intent is then evaluated on the new evidence: it is
+   refused by G-W, or it is permitted and passes guard 7 (ST-17).
 8. The send cutoff has not passed: `context.runtime_time ≤ intent_at + max_dispatch_latency_ms −
    max_transit_ms` (`ACTION_CONTRACT.md` §8.2). For an attempt that is not the first of its
    operation, the idempotency window computed at `context.runtime_time` is also still `OPEN`
@@ -918,8 +932,15 @@ Required for the implementation (week 3):
     with `STICKY_CONCLUSION_DROPPED` or `EVALUATION_MISMATCH`. The snapshots include duplicate
     pushes (same source and `source_event_id`, different content, later `received_at` or earlier
     `received_at` than the first copy). So the operator exit of ST-13 never depends on luck;
+  - ST-17 no loop of refused sends: for every reachable state and context in which
+    `RecordDispatchIntent` is applied, `RecordSendStarted` for that attempt under the same context
+    is applied (no guard refuses it; guard 8 cannot, because `admit` enforces AC-63). So guard 7
+    refuses only after evidence that arrived between the intent and the send start. After such an abort, an intent under the same evidence is either
+    refused by G-W or passes guard 7; for example, when the new evidence settles the unknown
+    attempt, the history becomes `ALL_CONFIRMED_NOT_APPLIED` and a `NEW_ATTEMPT` with a new
+    operation key is permitted and can start;
 - **Property tests** (Hypothesis). Random command sequences over random append-only evidence keep
-  ST-1 … ST-16. The same sequence applied twice gives equal states and events (determinism).
+  ST-1 … ST-17. The same sequence applied twice gives equal states and events (determinism).
 - **Coverage of the generated runs.** Both the exploration and the property tests cover `STATE` and
   `EFFECT` actions and all three retry-safety values, and reach: applied `SEND_STARTED`,
   `RESERVATION_RISK_RELEASED` and every other event type; resends of the same operation and new
@@ -927,7 +948,11 @@ Required for the implementation (week 3):
   `APPLIED_UNVERIFIED`, `ALREADY_SATISFIED`, `NOT_APPLIED`, `CANCELLED`, `REJECTED` and
   `CLOSED_BY_OPERATOR`; verification `VERIFIED`, `NOT_SATISFIED`, `ALREADY_SATISFIED` and `DISPUTED`;
   every `post_close_dispute` rule of §9; contrary evidence arriving between an intent and its send
-  start. The tests count these and fail if one is never reached.
+  start; a same-key resend definitively rejected while an earlier attempt of the operation is
+  `UNKNOWN`, after which an intent is refused by G-W; a same-key resend whose send start guard 7
+  refused and which was aborted, after which the next intent is refused by G-W (the aborted attempt
+  is the highest-numbered one); a same-key resend of a new operation, applied with
+  `RETRY_SAME_OPERATION_KEY` although an earlier operation is `CONFIRMED_NOT_APPLIED`. The tests count these and fail if one is never reached.
 - **Structural test.** No public function in `actraforge.domain` other than the event constructor has
   a parameter annotated with the event type (§10.4).
 - **Sealing** (OUTCOME_SEMANTICS §8). A sealed resolution never changes under any later sequence of
@@ -947,15 +972,21 @@ Required for the implementation (week 3):
 
 ## 13. Open points
 
-- **Resend that can never start.** An operation is sent twice: the first outcome stays `UNKNOWN`, the
-  second is rejected definitively. The history is `UNKNOWN` with an open window, so recovery row 5 and
-  G-W permit another same-key intent, but send-start guard 7 refuses it every time, and an aborted send
-  does not use the attempt budget. Nothing unsafe is sent, but a caller that retries without waiting
-  loops and adds an aborted attempt each time. Found by the week 4 lab driver, which bounds it with its
-  poll limit. The loop ends at the latest when the deduplication window ends, but until then each
-  aborted intent also moves the reference point and the arrival bound of C-4 later. Before the runtime
-  dispatches (week 9), `RecordDispatchIntent` should refuse such an intent under the same condition as
-  guard 7, and it must be decided whether `write_permitted` changes with it.
+- **Resend that can never start** (closed in revision 2). An operation is sent twice: the first
+  outcome stays `UNKNOWN`, the second is rejected definitively. Recovery row 5 permitted another
+  same-key intent, but guard 7 refused it every time, so a caller looped and added an aborted
+  attempt each time, each moving the reference point and the C-4 arrival bound later. Decision:
+  `write_permitted` itself stops the resend (OUTCOME_SEMANTICS §5.2 condition 6), so G-W refuses the
+  intent and the action reconciles. The action stays `IN_DOUBT` until the unknown attempt is settled;
+  how long it may stay is the reconciliation liveness point below.
+
+- **Timing aborts can repeat** (not covered by ST-17). If the worker keeps taking longer than
+  `max_dispatch_latency_ms − max_transit_ms` between an intent and its send start, intent →
+  `SEND_CUTOFF_PASSED` → abort can repeat. For a same-key resend the closing window bounds it; for
+  `DISPATCH` and `NEW_ATTEMPT` (a new key each time) nothing does, because an aborted attempt uses no
+  budget, and each abort moves the reference point (EVIDENCE_MODEL §6.2) and the C-4 arrival bound later. A bound (for example a
+  limit on aborted attempts, or escalation to `REVIEW`) is decided with the runtime dispatch
+  (roadmap weeks 9 and 11).
 
 - **Liveness:** reconciliation deadlines, backoff and automatic escalation to `REVIEW` when
   reconciliation never concludes: weeks 12 and 18.

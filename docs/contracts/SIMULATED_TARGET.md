@@ -1,6 +1,6 @@
 # Simulated target
 
-Status: draft, revision 2 (2026-12-19, week 5; revision 1 2026-12-19, week 4, independently reviewed). Defines the in-memory
+Status: draft, revision 4 (2026-12-22, week 6: the driver loop is `RUN_LOOP.md`); revision 3 (2026-12-22, week 6: driver step 4 raises on a `WRITE_NOT_PERMITTED` send start); revision 2 (2026-12-19, week 5; revision 1 2026-12-19, week 4, independently reviewed). Defines the in-memory
 fake device of Actraforge Lab,
 its wire interface, its ground truth, the adapter that turns its answers into evidence, two target
 profiles (with and without capabilities), four action definitions, and the expected results of the
@@ -138,7 +138,8 @@ return either:
 - `TimedOut(started_at, ended_at)`: no answer arrived. It does not say why.
 
 `SimulatedTransport` moves the clock: `request_ms` (default 20) before the target handles the request
-and `response_ms` (default 20) after. It never sends anything twice. `timeout_ms` must be at least
+and `response_ms` (default 20) after. It never sends anything twice, except under the fault
+`DUPLICATE_REQUEST` (`SIMULATED_FAULTS.md` §3). `timeout_ms` must be at least
 `request_ms + response_ms`; other values are refused.
 
 Faults apply to writes only. `SIMULATED_FAULTS.md` §3 and §5 add further faults. A fault plan lists one `WriteFault` per write in order; writes
@@ -262,15 +263,22 @@ authorization or concurrency. Every decision is taken by `actraforge.domain`; th
 commands through `apply` and carries out what was permitted. It never writes a decision rule of its
 own.
 
+From revision 4 the steps below are not coded in the driver: the driver runs the loop of
+`RUN_LOOP.md` (`next_step`, `record_step`, `dispatch_plan` from the domain) with the lab policy and
+only carries out each step. The list stays as the description of the resulting behaviour, which
+`RUN_LOOP.md` P-6 requires to be unchanged.
+
 1. `admit`, `RequestStart`, `Claim`.
 2. `STATE` action: read the goal resource and record the evaluation.
 3. If `Seal` is applied, stop.
 4. If `write_permitted` holds: choose the operation key from `decide_after_attempt` (a new key for
    `DISPATCH` and `NEW_ATTEMPT`, the same key for `RETRY_SAME_OPERATION_KEY`), then
    `RecordDispatchIntent`, `RecordSendStarted`, and only then one `write`. If the send start is
-   refused with `CANCELLATION_REQUESTED`, `REJECTION_RECORDED`, `WRITE_NOT_PERMITTED` or
-   `SEND_CUTOFF_PASSED`, record the abort instead and do not send; the next dispatch then waits for a
-   poll (step 6). After `EVALUATION_NOT_CURRENT`, record the evaluation and try the command once more.
+   refused with `CANCELLATION_REQUESTED`, `REJECTION_RECORDED` or `SEND_CUTOFF_PASSED`, record the
+   abort instead and do not send; the next dispatch then waits for a poll (step 6), a defensive pause
+   after a timing abort. `WRITE_NOT_PERMITTED` at the send start raises: the driver ingests nothing
+   between the intent and the send start, so it would mean that `STATE_MACHINE.md` ST-17 is broken,
+   and the lab must show that rather than absorb it (revision 3). After `EVALUATION_NOT_CURRENT`, record the evaluation and try the command once more.
    Any other refusal is a defect and raises. After a write, ingest the evidence and record the
    evaluation.
 5. Reconcile: query the status and the events if the profile supports them, wait `settle_ms`, read the

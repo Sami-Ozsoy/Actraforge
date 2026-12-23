@@ -137,6 +137,9 @@ Notes:
 
 - Row 1 applies to `NEVER_RETRY` too: if no request of the action was ever sent, nothing has been
   attempted yet.
+- Row 5 is a permission of this table only. `write_permitted` (`OUTCOME_SEMANTICS.md` §5.2
+  condition 6) still stops the resend when the target has already settled the latest operation
+  (a resend of it was definitively rejected); the action then reconciles as in rows 6–8.
 - Row 8 reconciles to learn the outcome, never to write; if reconciliation moves every attempt to
   `CONFIRMED_NOT_APPLIED`, row 3 stops.
 - Row 6: `NOT_APPLICABLE` with `IDEMPOTENT_WITH_KEY` is a contradictory declaration and is treated

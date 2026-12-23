@@ -613,12 +613,12 @@ def _assess_operation(
         assessments.append(assessment)
         conflict_ids.update(witnesses)
 
-    applied_latest = (
+    confirmation_time = (
         None
         if latest_sent is None
-        else max((record.observed.latest for record in applied), default=None)
+        else min((record.observed.latest for record in applied), default=None)
     )
-    return assessments, applied_latest, conflict_ids
+    return assessments, confirmation_time, conflict_ids
 
 
 def _read_results(
@@ -716,15 +716,15 @@ def evaluate(inp: EvaluationInput) -> EvaluationResult:
     attempt_conflict_ids: set[str] = set()
     reference_times = [attempt.intent_at for attempt in attempts]
     for key, operation in by_operation.items():
-        assessments, applied_latest, witnesses = _assess_operation(
+        assessments, confirmation_time, witnesses = _assess_operation(
             inp, operation, linked[key], reads, recorded
         )
         assessed.update((item.attempt_id, item) for item in assessments)
         attempt_conflict_ids.update(witnesses)
         if any(item.assessment.outcome is AttemptOutcome.CONFIRMED_APPLIED for item in assessments):
             confirmed_operations.add(key)
-        if applied_latest is not None:
-            reference_times.append(applied_latest)
+        if confirmation_time is not None:
+            reference_times.append(confirmation_time)
 
     ordered = tuple(assessed[attempt.attempt_id] for attempt in attempts)
     outcomes = [item.assessment.outcome for item in ordered]

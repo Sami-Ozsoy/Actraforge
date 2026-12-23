@@ -1,10 +1,13 @@
 """Check every lab module and enforce the caller/simulator boundary."""
 
 import ast
+from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
+
+import actraforge.domain as domain
 
 ROOT = Path(__file__).resolve().parents[2]
 STDLIB_IMPORTS = frozenset(
@@ -89,10 +92,24 @@ def _forbidden(owner: str, module: str, names: tuple[str, ...]) -> str | None:
     return "SL-4"
 
 
-def _violations(source: str, owner: str) -> list[str]:
+def _from_module(node: ast.ImportFrom, owner: str) -> str:
     package = (
         owner.removesuffix(".__init__") if owner.endswith(".__init__") else owner.rpartition(".")[0]
     )
+    return resolve_name("." * node.level + (node.module or ""), package)
+
+
+def _imports(node: ast.Import | ast.ImportFrom, owner: str) -> list[tuple[str, tuple[str, ...]]]:
+    if isinstance(node, ast.Import):
+        return [(alias.name, ()) for alias in node.names]
+    module = _from_module(node, owner)
+    names = tuple(alias.name for alias in node.names)
+    if module in {"lab", "actraforge"}:
+        return [(f"{module}.{name}", ()) for name in names]
+    return [(module, names)]
+
+
+def _violations(source: str, owner: str) -> list[str]:
     violations: list[str] = []
     tree = ast.parse(source)
     if owner.startswith("lab.") and owner.endswith(".__init__"):
@@ -110,17 +127,7 @@ def _violations(source: str, owner: str) -> list[str]:
         if alias.name == "sys" and alias.asname is not None
     }
     for node in nodes:
-        imports: list[tuple[str, tuple[str, ...]]]
-        if isinstance(node, ast.Import):
-            imports = [(alias.name, ()) for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            module = resolve_name("." * node.level + (node.module or ""), package)
-            names = tuple(alias.name for alias in node.names)
-            if module in {"lab", "actraforge"}:
-                imports = [(f"{module}.{name}", ()) for name in names]
-            else:
-                imports = [(module, names)]
-        else:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
             match node:
                 case ast.Name(id=name) if name in REFLECTION:
                     violations.append(f"SL-5: line {node.lineno}: {name}")
@@ -135,7 +142,7 @@ def _violations(source: str, owner: str) -> list[str]:
                 ):
                     violations.append(f"SL-5: line {node.lineno}: {ast.unparse(node)}")
             continue
-        for module, names in imports:
+        for module, names in _imports(node, owner):
             if (rule := _forbidden(owner, module, names)) is not None:
                 violations.append(
                     f"{rule}: line {node.lineno}: {module} {', '.join(names)}".rstrip()
@@ -143,19 +150,203 @@ def _violations(source: str, owner: str) -> list[str]:
     return violations
 
 
-def test_lab_import_boundaries_sl_1_through_sl_5() -> None:
-    violations: list[str] = []
+def _module_sources() -> Iterator[tuple[str, str]]:
     for directory in (ROOT, ROOT / "src"):
         package = "lab" if directory == ROOT else "actraforge"
         paths = sorted((directory / package).rglob("*.py"))
         assert paths
         for path in paths:
             owner = ".".join(path.relative_to(directory).with_suffix("").parts)
-            violations.extend(
-                f"{owner}: {violation}"
-                for violation in _violations(path.read_text(encoding="utf-8"), owner)
-            )
+            yield owner, path.read_text(encoding="utf-8")
+
+
+def test_lab_import_boundaries_sl_1_through_sl_5() -> None:
+    violations = [
+        f"{owner}: {violation}"
+        for owner, source in _module_sources()
+        for violation in _violations(source, owner)
+    ]
     assert not violations, "\n".join(violations)
+
+
+def _domain_bindings(imports: list[ast.Import | ast.ImportFrom], owner: str) -> dict[str, set[str]]:
+    bindings: dict[str, set[str]] = {"actraforge": set(), domain.__name__: set()}
+    for node in imports:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.partition(".")[0]
+                module = alias.name if alias.asname else root
+                if module in bindings:
+                    bindings[module].add(alias.asname or root)
+        elif _from_module(node, owner) == "actraforge":
+            bindings[domain.__name__].update(
+                alias.asname or alias.name for alias in node.names if alias.name == "domain"
+            )
+    return bindings
+
+
+def _internal_domain_attribute(
+    node: ast.AST, bindings: dict[str, set[str]], public: frozenset[str]
+) -> bool:
+    match node:
+        case ast.Attribute(value=ast.Name(id=root), attr=member):
+            domain_access = root in bindings[domain.__name__]
+        case ast.Attribute(
+            value=ast.Attribute(value=ast.Name(id=root), attr="domain"), attr=member
+        ):
+            domain_access = root in bindings["actraforge"]
+        case _:
+            return False
+    return domain_access and (member.startswith("_") or member not in public)
+
+
+def _annotations(nodes: list[ast.AST]) -> Iterator[ast.expr]:
+    for node in nodes:
+        match node:
+            case ast.arg(annotation=annotation) | ast.AnnAssign(annotation=annotation):
+                if annotation is not None:
+                    yield annotation
+            case ast.FunctionDef(returns=annotation) | ast.AsyncFunctionDef(returns=annotation):
+                if annotation is not None:
+                    yield annotation
+            case ast.TypeAlias(value=annotation):
+                yield annotation
+
+
+def _internal_string_annotation(
+    annotation: str, bindings: dict[str, set[str]], public: frozenset[str]
+) -> bool:
+    try:
+        tree = ast.parse(annotation.strip(), mode="eval")
+    except SyntaxError:
+        return False
+    return any(
+        _internal_domain_attribute(node, bindings, public)
+        or (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _internal_string_annotation(node.value, bindings, public)
+        )
+        for node in ast.walk(tree)
+    )
+
+
+def _domain_import_violations(source: str, owner: str, public: frozenset[str]) -> list[str]:
+    violations: list[str] = []
+    nodes = list(ast.walk(ast.parse(source)))
+    imports = [node for node in nodes if isinstance(node, (ast.Import, ast.ImportFrom))]
+    for imported in imports:
+        for module, names in _imports(imported, owner):
+            if module.startswith(f"{domain.__name__}.") or (
+                module == domain.__name__
+                and any(name.startswith("_") or name not in public for name in names)
+            ):
+                violations.append(f"{owner}:{imported.lineno}: {ast.unparse(imported)}")
+    bindings = _domain_bindings(imports, owner)
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and _internal_domain_attribute(node, bindings, public):
+            violations.append(f"{owner}:{node.lineno}: {ast.unparse(node)}")
+
+    # A forward reference can spell out the package without binding it in the module.
+    bindings["actraforge"].add("actraforge")
+    for annotation in _annotations(nodes):
+        for node in ast.walk(annotation):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and _internal_string_annotation(node.value, bindings, public)
+            ):
+                violations.append(f"{owner}:{node.lineno}: {ast.unparse(node)}")
+    return violations
+
+
+def test_lab_and_runtime_import_only_the_domain_public_api() -> None:
+    public = frozenset(domain.__all__)
+    violations = [
+        violation
+        for owner, source in _module_sources()
+        if not _within(owner, domain.__name__)
+        for violation in _domain_import_violations(source, owner, public)
+    ]
+    assert not violations, "\n".join(violations)
+
+
+@pytest.mark.parametrize(
+    ("owner", "source"),
+    [
+        ("lab.scenarios.driver", "import actraforge.domain.evaluation as evaluator"),
+        ("lab.adapters.device", "from actraforge.domain import evaluation"),
+        ("lab.adapters.device", "from actraforge.domain import _private as public"),
+        ("actraforge.application", "from .domain.evaluation import evaluate"),
+        ("actraforge.interfaces.__init__", "from ..domain import RecoveryContext"),
+    ],
+)
+def test_domain_import_boundary_rejects_internal_imports(owner: str, source: str) -> None:
+    assert _domain_import_violations(source, owner, frozenset(domain.__all__)) == [
+        f"{owner}:1: {source}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("owner", "source", "expression"),
+    [
+        (
+            "lab.scenarios.driver",
+            "from actraforge import domain\ndomain.evaluation.evaluate",
+            "domain.evaluation",
+        ),
+        ("lab.adapters.device", "import actraforge.domain as dm\ndm.evaluation", "dm.evaluation"),
+        (
+            "lab.adapters.device",
+            "import actraforge.domain\nactraforge.domain.evaluation.evaluate",
+            "actraforge.domain.evaluation",
+        ),
+        ("actraforge.application", "from . import domain\ndomain.evaluation", "domain.evaluation"),
+        (
+            "actraforge.interfaces.__init__",
+            "from .. import domain as dm\ndm._private",
+            "dm._private",
+        ),
+        (
+            "actraforge.application",
+            "import actraforge as af\naf.domain.evaluation",
+            "af.domain.evaluation",
+        ),
+        (
+            "lab.adapters.device",
+            "def inspect_result() -> 'actraforge.domain.evaluation.EvaluationResult': ...",
+            "'actraforge.domain.evaluation.EvaluationResult'",
+        ),
+        (
+            "lab.adapters.device",
+            "import actraforge.domain as dm\nvalue: list['dm.evaluation.EvaluationResult']",
+            "'dm.evaluation.EvaluationResult'",
+        ),
+    ],
+)
+def test_domain_import_boundary_rejects_internal_references(
+    owner: str, source: str, expression: str
+) -> None:
+    assert _domain_import_violations(source, owner, frozenset(domain.__all__)) == [
+        f"{owner}:{len(source.splitlines())}: {expression}"
+    ]
+
+
+def test_domain_import_boundary_accepts_public_references() -> None:
+    source = """\
+from . import domain
+import actraforge as af
+import actraforge.domain as dm
+
+def result(state: af.domain.ActionState) -> 'dm.TransitionResult':
+    return domain.apply(state)
+
+message = 'actraforge.domain.evaluation.EvaluationResult'
+"""
+    violations = _domain_import_violations(
+        source, "actraforge.application", frozenset(domain.__all__)
+    )
+    assert violations == []
 
 
 @pytest.mark.parametrize(

@@ -43,6 +43,8 @@ from actraforge.domain import (
     ChannelKind,
     Claim,
     Command,
+    DecisionKind,
+    DeliveryStatus,
     EventType,
     EvidenceAssertion,
     EvidenceKind,
@@ -72,12 +74,14 @@ from actraforge.domain import (
     admit,
     apply,
     axes_of,
-    check_state,
-    derive_event,
     derive_resolution,
-    evaluation_of,
     is_terminal,
     write_permitted,
+)
+from actraforge.domain.state_machine import (
+    check_state,
+    derive_event,
+    evaluation_of,
 )
 
 DEPTH = 10
@@ -134,6 +138,24 @@ FIRST = Frame(
     100, commands=(*BASE_COMMANDS, _intent(1, ATTEMPT.operation_key, 100), BEGIN_SEND, ABORT)
 )
 SECOND_SEND = RecordSendStarted(TOKEN, "a2")
+SECOND_ABORT = RecordSendAborted(TOKEN, "a2")
+THIRD_SEND = RecordSendStarted(TOKEN, "a3")
+THIRD_ABORT = RecordSendAborted(TOKEN, "a3")
+SECOND_REJECTED = record(
+    "resend-rejected",
+    EvidenceKind.TARGET_RESPONSE,
+    EvidenceAssertion.REJECTED_DEFINITIVE,
+    earliest=109,
+    latest=109,
+    value="a2",
+)
+FIRST_REJECTED = record(
+    "first-rejected",
+    EvidenceKind.TARGET_RESPONSE,
+    EvidenceAssertion.REJECTED_DEFINITIVE,
+    earliest=110,
+    latest=110,
+)
 REPLAYED_PUSH = record(
     "original-push",
     EvidenceKind.OPERATION_STATUS,
@@ -164,11 +186,20 @@ STATE = Exploration(
     (
         (
             FIRST,
+            Frame(106, commands=(_intent(2, "op", 106), SECOND_SEND, SECOND_ABORT)),
+            Frame(108, commands=(_intent(3, "op", 108), THIRD_SEND)),
             Frame(
-                106, commands=(_intent(2, "op", 106), SECOND_SEND, RecordSendAborted(TOKEN, "a2"))
+                109,
+                (SECOND_REJECTED,),
+                (_intent(3, "op", 109), THIRD_SEND, THIRD_ABORT, _intent(4, "op", 109)),
             ),
-            Frame(108, commands=(_intent(3, "op", 108), RecordSendStarted(TOKEN, "a3"))),
+            Frame(110, (FIRST_REJECTED,), (SECOND_SEND, SECOND_ABORT, _intent(3, "new", 110, 160))),
             Frame(120, commands=(BEGIN_SEND,)),
+        ),
+        (
+            FIRST,
+            Frame(110, (FIRST_REJECTED,), (_intent(2, "new", 110, 160), SECOND_SEND)),
+            Frame(111, commands=(_intent(3, "new", 111, 160), THIRD_SEND)),
         ),
         (FIRST, Frame(101, (read("pre-holds", 99, 99),), (BEGIN_SEND,))),
         (
@@ -204,6 +235,10 @@ STATE = Exploration(
         "budget/exhausted",
         "send/same_operation",
         "send/refused_write_not_permitted",
+        "intent/refused_after_resend_rejection",
+        "intent/refused_after_guard_7_aborts_same_key_resend",
+        "decision/new_operation_after_guard_7_abort",
+        "decision/resend_new_operation_after_earlier_rejection",
         "sealed/VERIFIED",
         "sealed/APPLIED_GOAL_NOT_MET",
         "sealed/ALREADY_SATISFIED",
@@ -350,6 +385,8 @@ def _check_transition(
         _check_current(before, context, "ST-3")
         _check_current(after, context, "ST-15")
         assert write_permitted(axes_of(before, context)), "ST-3"
+        start = apply(after, RecordSendStarted(command.token, command.attempt.attempt_id), context)
+        assert start.event is not None, f"ST-17: send start returned {start.code}"
     if before.claim_token is not None:
         assert after.claim_token == before.claim_token, "ST-4"
 
@@ -490,6 +527,22 @@ def _count(
             and evaluation_of(before, context).has_conflicting_attempt
         ):
             counts["send/contrary_evidence"] += 1
+        if (
+            isinstance(command, RecordDispatchIntent)
+            and result.code is RefusalCode.WRITE_NOT_PERMITTED
+            and len(before.attempts) >= 2
+        ):
+            latest = before.attempts[-1]
+            if (
+                latest.assessment.delivery is DeliveryStatus.REJECTED
+                and latest.assessment.outcome is AttemptOutcome.CONFIRMED_NOT_APPLIED
+                and any(
+                    attempt.record.operation_key == latest.record.operation_key
+                    and attempt.assessment.outcome is AttemptOutcome.UNKNOWN
+                    for attempt in before.attempts[:-1]
+                )
+            ):
+                counts["intent/refused_after_resend_rejection"] += 1
         return
     event = result.event
     if event is None:
@@ -507,6 +560,20 @@ def _count(
             counts[f"send/{kind}"] += 1
     if event.detail and event.detail.decision_kind is not None:
         counts[f"decision/{event.detail.decision_kind.value}"] += 1
+        if (
+            isinstance(command, RecordDispatchIntent)
+            and event.detail.decision_kind is DecisionKind.RETRY_SAME_OPERATION_KEY
+            and before.attempts[-1].send is SendState.SENDING
+            and before.attempts[-1].assessment.outcome is AttemptOutcome.UNKNOWN
+            and any(
+                item.record.operation_key != command.attempt.operation_key
+                and item.assessment.delivery is DeliveryStatus.REJECTED
+                and item.assessment.outcome is AttemptOutcome.CONFIRMED_NOT_APPLIED
+                for item in before.attempts[:-1]
+            )
+        ):
+            # ST-17 already checked that the send start applied in this context.
+            counts["decision/resend_new_operation_after_earlier_rejection"] += 1
     if before.sealed is None and after.sealed is not None:
         counts[f"sealed/{after.sealed.value}"] += 1
     if before.verification is not after.verification:
@@ -547,6 +614,45 @@ def _count(
         counts[f"post_close/{rules.index(True) + 1}"] += 1
 
 
+def _check_after_guard_7_abort(
+    before: ActionState,
+    command: RecordSendAborted,
+    context: TransitionContext,
+    after: ActionState,
+    alphabet: list[Letter],
+    counts: Counter[str],
+) -> None:
+    start = RecordSendStarted(command.token, command.attempt_id)
+    if apply(before, start, context).code is not RefusalCode.WRITE_NOT_PERMITTED:
+        return
+    for intent, intent_context in alphabet:
+        if (
+            not isinstance(intent, RecordDispatchIntent)
+            or intent_context != context
+            or intent.attempt.attempt_number != len(after.attempts) + 1
+        ):
+            continue
+        result = apply(after, intent, context)
+        _check_transition(after, intent, context, result)
+        if (
+            result.code is RefusalCode.WRITE_NOT_PERMITTED
+            and len(after.attempts) == 3
+            and all(
+                item.record.operation_key == intent.attempt.operation_key for item in after.attempts
+            )
+            and after.attempts[0].assessment.outcome is AttemptOutcome.UNKNOWN
+            and after.attempts[1].assessment.delivery is DeliveryStatus.REJECTED
+            and after.attempts[1].assessment.outcome is AttemptOutcome.CONFIRMED_NOT_APPLIED
+        ):
+            counts["intent/refused_after_guard_7_aborts_same_key_resend"] += 1
+        if (
+            result.event is not None
+            and result.event.detail is not None
+            and result.event.detail.decision_kind is DecisionKind.NEW_ATTEMPT
+        ):
+            counts["decision/new_operation_after_guard_7_abort"] += 1
+
+
 def _explore(case: Exploration, lane: tuple[Frame, ...], counts: Counter[str]) -> int:
     evidence: tuple[EvidenceRecord, ...] = ()
     contexts: list[TransitionContext] = []
@@ -585,6 +691,10 @@ def _explore(case: Exploration, lane: tuple[Frame, ...], counts: Counter[str]) -
                     result = apply(before, command, context)
                     _check_transition(before, command, context, result)
                     _count(counts, before, letter, result)
+                    if isinstance(command, RecordSendAborted) and result.event is not None:
+                        _check_after_guard_7_abort(
+                            before, command, context, result.state, alphabet, counts
+                        )
                 except (AssertionError, ValueError) as error:
                     error.add_note(f"Command sequence: {describe_path((*path, letter))}")
                     raise
@@ -611,7 +721,7 @@ def _explore(case: Exploration, lane: tuple[Frame, ...], counts: Counter[str]) -
         "effect-never-retry-blind",
     ],
 )
-def test_explore_st1_through_st16(case: Exploration) -> None:
+def test_explore_st1_through_st17(case: Exploration) -> None:
     begin = perf_counter()
     counts: Counter[str] = Counter()
     states = [_explore(case, lane, counts) for lane in case.lanes]

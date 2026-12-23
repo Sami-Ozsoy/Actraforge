@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
-from hypothesis import Phase, given, settings
+from hypothesis import Phase, example, given, settings
 from hypothesis import strategies as st
 from hypothesis.strategies import DataObject, DrawFn
 
@@ -21,7 +21,6 @@ from actraforge.domain import (
     Correlation,
     CorrelationKind,
     EffectGoal,
-    EvaluationInput,
     EvidenceRecord,
     EvidenceSource,
     GoalPair,
@@ -34,8 +33,6 @@ from actraforge.domain import (
     PreDispatchRejection,
     ProfileRef,
     ReadSemantics,
-    RecordedConclusions,
-    RecordedNotApplied,
     ResourceKey,
     ResourceKind,
     ResourceTemplate,
@@ -47,8 +44,6 @@ from actraforge.domain import (
     TenantBinding,
     WriteHistoryOutcome,
     canonical_object,
-    evaluate,
-    goal_verifiable,
 )
 from actraforge.domain import AssessmentBasis as Basis
 from actraforge.domain import AttemptOutcome as Outcome
@@ -58,6 +53,15 @@ from actraforge.domain import EvidenceKind as Kind
 from actraforge.domain import GoalVerification as Verification
 from actraforge.domain import TargetCapability as Capability
 from actraforge.domain import TrustLevel as Trust
+from actraforge.domain.action import (
+    goal_verifiable,
+)
+from actraforge.domain.evaluation import (
+    EvaluationInput,
+    RecordedConclusions,
+    RecordedNotApplied,
+    evaluate,
+)
 
 TENANT = "tenant"
 ACTION = "action"
@@ -797,30 +801,131 @@ def _reference_point(inp: EvaluationInput, records: list[EvidenceRecord]) -> int
     if not dispatched:
         return None
     sent_keys = {a.operation_key for a in dispatched if a.attempt_id not in inp.unsent_attempt_ids}
-    request_ids = {
-        a.attempt_id
-        for a in inp.attempts
-        if a.operation_key in sent_keys and a.attempt_id not in inp.unsent_attempt_ids
-    }
+    applied = [
+        record
+        for record in records
+        if record.assertion in (Assertion.APPLIED, Assertion.EFFECT_OCCURRED)
+    ]
     times = [a.intent_at for a in inp.attempts]
-    for record in records:
-        if record.assertion in (Assertion.APPLIED, Assertion.EFFECT_OCCURRED) and (
-            (
-                record.correlation.kind is CorrelationKind.REQUEST_BOUND
-                and record.correlation.value in request_ids
-            )
-            or (
-                record.correlation.kind is CorrelationKind.OPERATION_KEY
-                and record.correlation.value in sent_keys
-            )
-        ):
-            times.append(record.observed.latest)
+    for key in sent_keys:
+        # Under C-3, key-correlated applied records reach every attempt of the operation.
+        # A request-bound applied record tied to an aborted attempt also reaches its sent siblings.
+        links = {
+            Correlation(CorrelationKind.REQUEST_BOUND, a.attempt_id)
+            for a in inp.attempts
+            if a.operation_key == key and a.attempt_id not in inp.unsent_attempt_ids
+        }
+        if inp.profile.operation_key_echo:
+            links.add(Correlation(CorrelationKind.OPERATION_KEY, key))
+        confirmations = [
+            record.observed.latest for record in applied if record.correlation in links
+        ]
+        if confirmations:
+            times.append(min(confirmations))
     return max(times) + inp.definition.settle_ms
 
 
-@given(inp=snapshots(STATE_DEFINITION))
+def _repeated_confirmation_snapshot(
+    confirmation_times: list[int], *, state: int = 1
+) -> EvaluationInput:
+    operation_key = "op-1"
+    operation = Correlation(CorrelationKind.OPERATION_KEY, operation_key)
+    attempts = (
+        AttemptRecord("a0", ACTION, 1, operation_key, 40, 65, HASH),
+        AttemptRecord("a1", ACTION, 2, operation_key, 50, 65, HASH),
+    )
+    # Keep ingestion order independent of observation time.
+    confirmations = tuple(
+        replace(
+            _query_record(
+                f"status-{index}", Kind.OPERATION_STATUS, Assertion.APPLIED, operation, at, at
+            ),
+            received_at=100,
+        )
+        for index, at in enumerate(confirmation_times)
+    )
+    read_at = min(confirmation_times) + STATE_DEFINITION.settle_ms
+    read = replace(
+        _query_record("read", Kind.STATE_READ, None, GOAL_LINK, read_at, read_at, state=state),
+        received_at=110,
+    )
+    return EvaluationInput(
+        TENANT,
+        ACTION,
+        STATE_DEFINITION,
+        PROFILE,
+        canonical_object((("id", "dev-1"),)),
+        attempts,
+        frozenset(),
+        frozenset(),
+        (*confirmations, read),
+        RecordedConclusions((), frozenset(), False),
+        110,
+    )
+
+
+@st.composite
+def _repeated_confirmation_snapshots(draw: DrawFn) -> EvaluationInput:
+    primary_times = draw(st.lists(st.integers(65, 85), min_size=2, max_size=4, unique=True))
+    inp = _repeated_confirmation_snapshot(primary_times, state=draw(st.integers(1, 2)))
+    primary_key = inp.attempts[0].operation_key
+    other = AttemptRecord("other", ACTION, 3, "op-2", 51, 76, HASH)
+    unsent = AttemptRecord("unsent", ACTION, 4, primary_key, 52, 65, HASH)
+    sibling = draw(st.sampled_from((inp.attempts[0], other)))
+    aborted = replace(sibling, attempt_id="aborted", attempt_number=5, intent_at=53)
+    never_sent = AttemptRecord("never-sent", ACTION, 6, "op-3", 54, 79, HASH)
+
+    other_times = draw(st.lists(st.integers(60, 90), min_size=2, max_size=3, unique=True))
+    never_sent_times = draw(st.lists(st.integers(91, 99), min_size=2, max_size=3, unique=True))
+    confirmations = (
+        *(
+            _query_record(
+                f"{attempt.operation_key}-{index}",
+                Kind.OPERATION_STATUS,
+                Assertion.APPLIED,
+                Correlation(CorrelationKind.OPERATION_KEY, attempt.operation_key),
+                at,
+                at,
+            )
+            for attempt, times in ((other, other_times), (never_sent, never_sent_times))
+            for index, at in enumerate(times)
+        ),
+        _response(
+            "unsent-response", unsent.attempt_id, Assertion.APPLIED, draw(st.integers(55, 59))
+        ),
+        _response(
+            "aborted-response", aborted.attempt_id, Assertion.APPLIED, draw(st.integers(60, 90))
+        ),
+    )
+    # The unsent response can precede the genuine confirmations. The never-sent operation's
+    # statuses come later than any confirmation of a sent operation.
+    aborted_ids = {aborted.attempt_id}
+    unsent_ids = {unsent.attempt_id}
+    (aborted_ids if draw(st.booleans()) else unsent_ids).add(never_sent.attempt_id)
+    return replace(
+        inp,
+        attempts=(*inp.attempts, other, unsent, aborted, never_sent),
+        aborted_attempt_ids=frozenset(aborted_ids),
+        unsent_attempt_ids=frozenset(unsent_ids),
+        evidence=(
+            *inp.evidence[:-1],
+            *(replace(record, received_at=100) for record in confirmations),
+            inp.evidence[-1],
+        ),
+    )
+
+
+@given(
+    inp=st.one_of(
+        snapshots(STATE_DEFINITION),
+        _repeated_confirmation_snapshots(),
+    )
+)
+@example(inp=_repeated_confirmation_snapshot([60, 80]))
+@example(inp=_repeated_confirmation_snapshot([85, 60, 75], state=2))
 @settings(max_examples=300)
 def test_g3_g5_g6_have_latest_fresh_verification_witnesses(inp: EvaluationInput) -> None:
+    """EVIDENCE_MODEL §6.2 uses the earliest confirmation of each operation."""
     result = evaluate(inp)
     records = _eligible(inp)
     reference = _reference_point(inp, records)
@@ -911,6 +1016,7 @@ def test_action_axes_accept_evaluation_and_actions_without_dispatch_cannot_verif
         and result.history is WriteHistoryOutcome.UNKNOWN
         else IdempotencyWindow.NOT_APPLICABLE
     )
+    attempts = sorted(inp.attempts, key=lambda attempt: attempt.attempt_number)
     ActionAxes(
         action_kind=inp.definition.action_kind,
         retry_safety=retry_safety,
@@ -923,5 +1029,10 @@ def test_action_axes_accept_evaluation_and_actions_without_dispatch_cannot_verif
         history=result.history,
         has_unresolved_attempt=result.has_unresolved_attempt,
         has_conflicting_attempt=result.has_conflicting_attempt,
+        latest_operation_settled=any(
+            attempt.operation_key == attempts[-1].operation_key
+            and evaluated.assessment.outcome is Outcome.CONFIRMED_NOT_APPLIED
+            for attempt, evaluated in zip(attempts, result.attempts, strict=True)
+        ),
         budget_remaining=no_dispatch or retry_safety is not RetrySafety.NEVER_RETRY,
     )

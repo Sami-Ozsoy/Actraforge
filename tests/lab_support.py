@@ -190,7 +190,12 @@ def assert_truth(
         _assert_goal(
             world, result, requested, state_action, bool(sends), bool(effects), bool(own_effects)
         )
-    if not world.defects and not world.false_success_used:
+    declared_skew = PROFILES[definition.target_profile.profile_id].max_clock_skew_ms
+    if (
+        not world.defects
+        and not world.false_success_used
+        and abs(world.clock_offset_ms) <= declared_skew
+    ):
         assert result.resolution is not ActionResolution.DISPUTED, "O-10: disputed resolution"
         assert all(
             attempt.assessment.basis is not AssessmentBasis.CONFLICTING_EVIDENCE

@@ -12,19 +12,23 @@ from actraforge.domain import (
     CanonicalObject,
     CanonicalValue,
     CanonicalValueError,
-    HashKind,
     Principal,
     PrincipalError,
     PrincipalKind,
     StateObject,
     canonical_bytes,
-    canonical_hash,
     canonical_object,
     canonical_text,
-    encode_principal,
-    is_v1_hash,
     parse_json_text,
     to_canonical,
+)
+from actraforge.domain.canonical import (
+    HashKind,
+    canonical_hash,
+    is_v1_hash,
+)
+from actraforge.domain.principal import (
+    encode_principal,
 )
 
 PATH = Path(__file__).resolve().parents[2] / "docs/contracts/ACTION_CONTRACT.md"

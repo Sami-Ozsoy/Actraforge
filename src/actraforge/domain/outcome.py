@@ -7,6 +7,7 @@ from typing import assert_never
 from .declared import ActionKind, _require_type, _RuleError
 from .recovery import (
     AttemptOutcome,
+    DecisionKind,
     IdempotencyWindow,
     RecoveryContext,
     RetrySafety,
@@ -164,10 +165,11 @@ class ActionAxes:
     history: WriteHistoryOutcome
     has_unresolved_attempt: bool
     has_conflicting_attempt: bool
+    latest_operation_settled: bool
     budget_remaining: bool
 
     def __post_init__(self) -> None:
-        """Enforce V-10 through V-18 before any decision uses these axes."""
+        """Enforce V-10 through V-18 and V-22 before any decision uses these axes."""
         _require_type(self.action_kind, ActionKind, "action_kind")
         _require_type(self.retry_safety, RetrySafety, "retry_safety")
         _require_type(self.idempotency_window, IdempotencyWindow, "idempotency_window")
@@ -179,6 +181,7 @@ class ActionAxes:
         _require_type(self.history, WriteHistoryOutcome, "history")
         _require_type(self.has_unresolved_attempt, bool, "has_unresolved_attempt")
         _require_type(self.has_conflicting_attempt, bool, "has_conflicting_attempt")
+        _require_type(self.latest_operation_settled, bool, "latest_operation_settled")
         _require_type(self.budget_remaining, bool, "budget_remaining")
 
         no_dispatch = self.history is WriteHistoryOutcome.NO_WRITE_DISPATCHED
@@ -225,6 +228,8 @@ class ActionAxes:
             and self.budget_remaining
         ):
             raise OutcomeRuleError("V-18", "remaining budget disagrees with dispatch history")
+        if no_dispatch and self.latest_operation_settled:
+            raise OutcomeRuleError("V-22", "a settled operation requires a dispatched attempt")
 
 
 def derive_attribution(verification: GoalVerification, history: WriteHistoryOutcome) -> Attribution:
@@ -274,6 +279,10 @@ def write_permitted(axes: ActionAxes) -> bool:
         )
         and not axes.has_conflicting_attempt
         and axes.budget_remaining
+        and (
+            recovery.kind is not DecisionKind.RETRY_SAME_OPERATION_KEY
+            or not axes.latest_operation_settled
+        )
     )
 
 

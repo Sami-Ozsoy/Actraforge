@@ -22,7 +22,13 @@ from actraforge.domain import (
     TrustLevel,
 )
 from lab.adapters.device import DeviceAdapter
-from lab.scenarios.definitions import BARE_REBOOT, BARE_UPDATE, FULL_REBOOT, FULL_UPDATE
+from lab.scenarios.definitions import (
+    BARE_REBOOT,
+    BARE_UPDATE,
+    FULL_PROFILE,
+    FULL_REBOOT,
+    FULL_UPDATE,
+)
 from lab.simulator.target import TargetDefect
 from lab.simulator.transport import WriteFault
 from lab.simulator.truth import TruthEntry, TruthKind
@@ -284,3 +290,21 @@ def test_o10_exempts_world_defects_and_used_false_success(
     )
     claimed = replace(result, resolution=ActionResolution.DISPUTED)
     assert_truth(world, FULL_UPDATE, claimed, requested, partial=partial)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("over_declared_skew", [False, True])
+def test_o10_exempts_only_clock_offsets_beyond_declared_skew(
+    partial: bool, direction: int, over_declared_skew: bool
+) -> None:
+    offset = direction * (FULL_PROFILE.max_clock_skew_ms + int(over_declared_skew))
+    world, result, requested = run_scenario(
+        FULL_UPDATE, Scenario.CHANGE, (), False, clock_offset_ms=offset
+    )
+    claimed = replace(result, resolution=ActionResolution.DISPUTED)
+    if over_declared_skew:
+        assert_truth(world, FULL_UPDATE, claimed, requested, partial=partial)
+    else:
+        with pytest.raises(AssertionError, match=r"^O-10: disputed resolution"):
+            assert_truth(world, FULL_UPDATE, claimed, requested, partial=partial)

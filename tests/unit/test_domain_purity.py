@@ -69,9 +69,37 @@ def _imported_modules(node: ast.Import | ast.ImportFrom, package: str) -> list[s
     return [module]
 
 
-def _purity_violations(source: str, package: str = DOMAIN_PACKAGE) -> list[str]:
+def _context_hash_initializers(tree: ast.Module) -> set[ast.Attribute]:
+    """Recognize the three G-D assignments in the frozen context's initializer."""
+    assignments = {
+        f"object.__setattr__(self, '{name}_hash', {name}_hash(self.{name}))"
+        for name in ("definition", "profile", "payload")
+    }
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name != "TransitionContext":
+            continue
+        for method in node.body:
+            if isinstance(method, ast.FunctionDef) and method.name == "__post_init__":
+                return {
+                    stmt.value.func
+                    for stmt in method.body
+                    if isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Attribute)
+                    and ast.unparse(stmt.value) in assignments
+                }
+    return set()
+
+
+def _purity_violations(
+    source: str, package: str = DOMAIN_PACKAGE, *, module: str = ""
+) -> list[str]:
+    tree = ast.parse(source)
+    initializers = (
+        _context_hash_initializers(tree) if module == f"{DOMAIN_PACKAGE}.state_machine" else set()
+    )
     violations = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for module in _imported_modules(node, package):
                 if (
@@ -81,7 +109,7 @@ def _purity_violations(source: str, package: str = DOMAIN_PACKAGE) -> list[str]:
                 ):
                     violations.append(f"line {node.lineno}: forbidden import {module}")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__"):
+            if node.attr.startswith("__") and node.attr.endswith("__") and node not in initializers:
                 violations.append(f"line {node.lineno}: forbidden dunder attribute {node.attr}")
             elif isinstance(node.value, ast.Name) and node.value.id == "builtins":
                 violations.append(f"line {node.lineno}: forbidden attribute builtins.{node.attr}")
@@ -113,7 +141,9 @@ def test_domain_modules_remain_pure() -> None:
         package = ".".join((DOMAIN_PACKAGE, *path.parent.relative_to(DOMAIN_DIR).parts))
         violations.extend(
             f"{path.relative_to(DOMAIN_DIR)}:{violation}"
-            for violation in _purity_violations(path.read_text(encoding="utf-8"), package)
+            for violation in _purity_violations(
+                path.read_text(encoding="utf-8"), package, module=f"{package}.{path.stem}"
+            )
         )
     assert not violations, "\n".join(violations)
 
@@ -164,6 +194,26 @@ def test_domain_modules_remain_pure() -> None:
 )
 def test_purity_checker_rejects_forbidden_source(source: str, violation: str) -> None:
     assert _purity_violations(source) == [f"line 1: {violation}"]
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "module"),
+    [
+        ("update", "payload_hash", "state_machine"),
+        ("__post_init__", "payload", "state_machine"),
+        ("__post_init__", "payload_hash", "outcome"),
+    ],
+)
+def test_purity_checker_rejects_setattr_outside_gd_initializers(
+    method: str, field: str, module: str
+) -> None:
+    source = (
+        f"class TransitionContext:\n    def {method}(self):\n"
+        f"        object.__setattr__(self, {field!r}, payload_hash(self.payload))"
+    )
+    assert _purity_violations(source, module=f"{DOMAIN_PACKAGE}.{module}") == [
+        "line 3: forbidden dunder attribute __setattr__"
+    ]
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 # Outcome semantics
 
-Status: draft, revision 3 (2026-12-08, week 2). Defines every axis that describes what is known
+Status: draft, revision 4 (2026-12-22, week 6). Defines every axis that describes what is known
 about an action, which combinations are invalid, how the write permission and the overall action
 resolution are derived, and when a resolution is sealed. Implemented in `actraforge.domain`
 (planned). Evidence rules (trust, time, correlation) are in [`EVIDENCE_MODEL.md`](EVIDENCE_MODEL.md);
@@ -17,6 +17,12 @@ forbids a later `CONFIRMED_APPLIED` history (an earlier unknown attempt can turn
 the rejection), which changes the valid count to 21,168; effect-absent evidence follows
 `EVIDENCE_MODEL.md` revision 3; the reservation release for an operator closing before any dispatch
 is stated.
+
+Revision 4 (2026-12-22, week 6) closes the "resend that can never start" gap (`STATE_MACHINE.md`
+§13, found by the week 4 lab): a new flag `latest_operation_settled` (§4.1) and a sixth condition of
+`write_permitted` (§5.2) stop a same-key resend of an operation the target has already settled. The
+input domain doubles and the valid count becomes 41,328 (V-22). The derivation table (§5.3) is
+unchanged.
 
 The axes are kept apart on purpose. Mixing them is how "ACK means success", "the goal holds, so we
 did it" and "timeout means it failed" enter a system.
@@ -152,13 +158,18 @@ all attempts:
   pending at the target and may apply later (INV-D2).
 - **`has_conflicting_attempt`**: some attempt's basis is `CONFLICTING_EVIDENCE`. It implies
   `has_unresolved_attempt` (A-4, A-5).
+- **`latest_operation_settled`**: some attempt whose operation key equals the key of the attempt
+  with the highest number has outcome `CONFIRMED_NOT_APPLIED`. The target has then settled that
+  operation, so a resend of it with the identical request is pointless. It says nothing about an
+  earlier attempt of the operation that is still `UNKNOWN`: a definitive rejection of a resend does
+  not show that the first request never applies.
 
 ### 4.2 `GoalVerification`
 
 What trusted evidence says about the **goal**, independent of which attempt caused it. The rules
 that produce each value are `EVIDENCE_MODEL.md` §7.2. "After the reference point" means observed
-after the latest dispatch and after the evidence that confirmed any applied attempt, plus the
-settle delay (`EVIDENCE_MODEL.md` §6.2).
+after the latest dispatch and after the earliest evidence that confirmed each applied operation,
+plus the settle delay (`EVIDENCE_MODEL.md` §6.2, revision 5).
 
 | Member | Meaning |
 | --- | --- |
@@ -242,6 +253,7 @@ nothing, because `write_permitted` is already false and the resolution follows R
 | `history` | `WriteHistoryOutcome` |
 | `has_unresolved_attempt` | bool (§4.1) |
 | `has_conflicting_attempt` | bool (§4.1) |
+| `latest_operation_settled` | bool (§4.1) |
 | `budget_remaining` | bool: the number of dispatched attempts is below the action definition's attempt budget (`ACTION_CONTRACT.md` §8) |
 
 ### 5.2 Write permission
@@ -252,7 +264,17 @@ nothing, because `write_permitted` is already false and the resolution follows R
 2. `attestation = NONE`, `rejection = NONE`, `cancellation = NONE`;
 3. `verification` ∉ {`DISPUTED`, `VERIFIED`, `ALREADY_SATISFIED`};
 4. not `has_conflicting_attempt`;
-5. `budget_remaining`.
+5. `budget_remaining`;
+6. if the decision of condition 1 is `RETRY_SAME_OPERATION_KEY`: not `latest_operation_settled`.
+
+Condition 6 (revision 4) closes a loop. With one attempt `UNKNOWN` and a resend of the same operation
+definitively rejected, the history is `UNKNOWN`, so recovery row 5 permits a same-key resend, but the
+send-start guard (`STATE_MACHINE.md` §5.3 guard 7) refuses it every time, and each refused intent was
+recorded and aborted. Now the write is not permitted, and the action reconciles like recovery rows
+6–8 until the unknown attempt is settled. `NEW_ATTEMPT` is not affected: a new operation uses a new
+key, and history `ALL_CONFIRMED_NOT_APPLIED` already shows that every earlier operation never applies.
+The recovery table stays a function of the history alone; condition 6 is a write stop like
+conditions 2–5.
 
 The pre-dispatch transaction (ADR 0004 §5) evaluates `write_permitted` over PostgreSQL state as its
 recovery step (step 5, which ADR 0004 names by `decide_after_attempt`, condition 1 here), in
@@ -375,6 +397,7 @@ operator; registration reports this as a warning.
 | V-19 | `Attribution` equals the value given by §4.3. |
 | V-20 | `write_permitted` ⇒ the derived resolution is `OPEN` or `IN_DOUBT`. |
 | V-21 | History `NO_WRITE_DISPATCHED` and no row R1–R8 matches ⇒ `write_permitted`. |
+| V-22 | `latest_operation_settled` ⇒ history ≠ `NO_WRITE_DISPATCHED` (a `CONFIRMED_NOT_APPLIED` attempt was dispatched). |
 
 V-20 and V-21 are consequences of §5.2 and §5.3, checked by the tests rather than imposed on inputs.
 V-01 involves the capability set and is checked by the definition validator
@@ -395,7 +418,9 @@ This contract refines INV-01, INV-02, INV-03, INV-04, INV-15, INV-16, INV-18, IN
 and INV-A1 … INV-A3.
 
 **Enumeration domain.** All combinations of the §5.1 inputs: 2 × 3 × 4 × 2 × 4 × 2 × 3 × 7 × 4 × 2 ×
-2 × 2 = 258,048 (21,168 valid under §6.2). The validity predicate (§6.2) is evaluated on each;
+2 × 2 × 2 = 516,096 (41,328 valid under §6.2: the 21,168 of revision 3 with
+`latest_operation_settled` false, and the 20,160 of them with a dispatched history again with it
+true). The validity predicate (§6.2) is evaluated on each;
 `write_permitted` and the resolution are derived, never enumerated as free inputs. Validity is
 necessary, not sufficient, for reachability: for example R1 also matches combinations whose
 resolution with attestation `NONE` would be terminal, which §4.4 never lets an operator reach. The
@@ -410,6 +435,9 @@ separately. Tests required for the implementation:
 - `write_permitted` is never true with verification `DISPUTED`, `VERIFIED` or `ALREADY_SATISFIED`,
   with a conflicting attempt, with any attestation, rejection or cancellation, with history
   `CONFIRMED_APPLIED`, or without `budget_remaining` (V-20, V-21 included).
+- `write_permitted` is never true with `latest_operation_settled` and recovery decision
+  `RETRY_SAME_OPERATION_KEY`; for every valid combination, flipping `latest_operation_settled`
+  changes `write_permitted` only when that decision applies, and never changes the resolution.
 - R2, R3 and R6 never match a history with a dispatched attempt.
 - Attestation: for every valid combination with attestation `NONE` and a non-terminal resolution,
   setting any attestation yields `CLOSED_BY_OPERATOR` and leaves verification, attribution and

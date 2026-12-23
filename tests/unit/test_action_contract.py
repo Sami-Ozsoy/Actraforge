@@ -22,7 +22,6 @@ from actraforge.domain import (
     EffectGoal,
     EvidenceKind,
     GoalPair,
-    GoalResult,
     GoalSource,
     IdCase,
     IdempotencyWindow,
@@ -45,31 +44,36 @@ from actraforge.domain import (
     TenantBinding,
     WriteHistoryOutcome,
     canonical_object,
-    canonical_resource_key,
     canonical_text,
     content_hash,
-    definition_hash,
     definition_warnings,
-    encode_definition,
-    encode_principal,
-    encode_profile,
-    evaluate_goal,
-    expiry_deadline_passed,
-    goal_verifiable,
-    idempotency_window,
     operation_expires_at,
     parse_json_text,
-    payload_hash,
     payload_schema_hash,
-    profile_hash,
-    request_hash,
     resolve_pointer,
     resource_keys,
     target_request_hash,
     validate_definition,
     validate_profile,
 )
-from actraforge.domain.action import _encode_request
+from actraforge.domain.action import (
+    GoalResult,
+    _encode_request,
+    canonical_resource_key,
+    definition_hash,
+    encode_definition,
+    encode_profile,
+    evaluate_goal,
+    expiry_deadline_passed,
+    goal_verifiable,
+    idempotency_window,
+    payload_hash,
+    profile_hash,
+    request_hash,
+)
+from actraforge.domain.principal import (
+    encode_principal,
+)
 
 PATH = Path(__file__).resolve().parents[2] / "docs/contracts/ACTION_CONTRACT.md"
 REF = ProfileRef("acme.device", 1)

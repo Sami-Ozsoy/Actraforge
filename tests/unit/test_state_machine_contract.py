@@ -3,6 +3,7 @@
 import re
 from dataclasses import asdict, fields, replace
 from enum import StrEnum
+from inspect import signature
 from pathlib import Path
 from typing import get_args
 
@@ -20,6 +21,7 @@ from test_evaluation_contract import (
     record,
 )
 
+import actraforge.domain.state_machine as state_machine
 from actraforge.domain import (
     AcceptAttestation,
     ActionResolution,
@@ -33,7 +35,6 @@ from actraforge.domain import (
     Claim,
     Command,
     DecisionKind,
-    EvaluationResult,
     EventDetail,
     EventType,
     EvidenceAssertion,
@@ -41,6 +42,7 @@ from actraforge.domain import (
     EvidenceRecord,
     GoalPair,
     GoalVerification,
+    IdempotencyWindow,
     Lifecycle,
     LifecycleEvent,
     MoveToReview,
@@ -70,21 +72,31 @@ from actraforge.domain import (
     StateMachineError,
     TransitionContext,
     TransitionResult,
+    WriteHistoryOutcome,
     admit,
     apply,
-    cancellation_of,
+    axes_of,
     canonical_object,
-    check_state,
-    definition_hash,
-    derive_event,
-    evaluation_of,
-    payload_hash,
-    profile_hash,
-    recorded_conclusions,
-    state_machine,
+    derive_resolution,
+    write_permitted,
 )
 from actraforge.domain import AssessmentBasis as Basis
 from actraforge.domain import DeliveryStatus as Delivery
+from actraforge.domain.action import (
+    definition_hash,
+    payload_hash,
+    profile_hash,
+)
+from actraforge.domain.evaluation import (
+    EvaluationResult,
+)
+from actraforge.domain.state_machine import (
+    cancellation_of,
+    check_state,
+    derive_event,
+    evaluation_of,
+    recorded_conclusions,
+)
 
 CONTRACT = (
     Path(__file__).resolve().parents[2] / "docs" / "contracts" / "STATE_MACHINE.md"
@@ -429,6 +441,30 @@ def test_sm1_through_sm13() -> None:
         replace(PENDING, post_close_dispute=True)
     with pytest.raises(StateMachineError, match=r"^SM-13:"):
         check_state(replace(running(), verification=GoalVerification.VERIFIED), CONTEXT)
+
+
+def test_gd_context_hashes_match_action_hashes() -> None:
+    assert CONTEXT.definition_hash == definition_hash(CONTEXT.definition)
+    assert CONTEXT.profile_hash == profile_hash(CONTEXT.profile)
+    assert CONTEXT.payload_hash == payload_hash(CONTEXT.payload)
+
+
+def test_gd_context_constructor_excludes_derived_hashes() -> None:
+    assert {"definition_hash", "profile_hash", "payload_hash"}.isdisjoint(
+        signature(TransitionContext).parameters
+    )
+
+
+def test_gd_context_replace_recomputes_derived_hashes() -> None:
+    updated = replace(
+        CONTEXT,
+        definition=replace(CONTEXT.definition, version=2),
+        profile=replace(CONTEXT.profile, version=2),
+        payload="updated payload",
+    )
+    assert updated.definition_hash == definition_hash(updated.definition)
+    assert updated.profile_hash == profile_hash(updated.profile)
+    assert updated.payload_hash == payload_hash(updated.payload)
 
 
 def test_guards_gd_gv_availability_claim_and_principal() -> None:
@@ -852,7 +888,8 @@ def test_c4_cancellation_after_arrival_bound_settles_both_sent_attempts() -> Non
     ] * 2
 
 
-def test_st12_confirmed_non_application_of_same_operation_blocks_send() -> None:
+def test_st17_new_operation_can_start_after_guard_7_aborts_a_resend() -> None:
+    """ST-17 permits a new key after rejection settles the only sent attempt."""
     planned, _ = _plan_resend()
     rejected = snapshot(
         record(
@@ -870,6 +907,133 @@ def test_st12_confirmed_non_application_of_same_operation_blocks_send() -> None:
     assert recorded.attempts[0].assessment == NO_APPLY
     assert recorded.attempts[1].send is SendState.INTENT
     no_step(recorded, send, RefusalCode.WRITE_NOT_PERMITTED, rejected)
+    aborted, _ = step(recorded, RecordSendAborted(TOKEN, "a2"), EventType.SEND_ABORTED, rejected)
+    axes = axes_of(aborted, rejected)
+    assert axes.latest_operation_settled
+    assert axes.history is WriteHistoryOutcome.ALL_CONFIRMED_NOT_APPLIED
+    assert write_permitted(axes)
+    new_operation = replace(
+        ATTEMPT,
+        attempt_id="a3",
+        attempt_number=3,
+        operation_key="new",
+        intent_at=rejected.runtime_time,
+        expires_at=rejected.runtime_time + 50,
+    )
+    next_intent, event = step(
+        aborted,
+        RecordDispatchIntent(TOKEN, new_operation),
+        EventType.DISPATCH_INTENT_RECORDED,
+        rejected,
+    )
+    assert event.detail == EventDetail(
+        3, DecisionKind.NEW_ATTEMPT, ReasonCode.ALL_CONFIRMED_NOT_APPLIED_RETRY_PERMITTED
+    )
+    assert not axes_of(next_intent, rejected).latest_operation_settled
+    step(next_intent, RecordSendStarted(TOKEN, "a3"), EventType.SEND_STARTED, rejected)
+
+
+def test_st17_settled_resend_blocks_dispatch_intent_while_first_attempt_is_unknown() -> None:
+    """ST-17 stops the next intent without resolving the first attempt."""
+    planned, context = _plan_resend()
+    assert planned.attempts[0].assessment.outcome is AttemptOutcome.UNKNOWN
+    sent, _ = step(planned, RecordSendStarted(TOKEN, "a2"), EventType.SEND_STARTED, context)
+    rejected = snapshot(
+        record(
+            "resend-rejected",
+            EvidenceKind.TARGET_RESPONSE,
+            EvidenceAssertion.REJECTED_DEFINITIVE,
+            earliest=106,
+            latest=106,
+            value="a2",
+        ),
+        at=107,
+    )
+    recorded, _ = step(sent, RecordEvaluation(), EventType.EVALUATION_RECORDED, rejected)
+    assert [attempt.assessment.outcome for attempt in recorded.attempts] == [
+        AttemptOutcome.UNKNOWN,
+        AttemptOutcome.CONFIRMED_NOT_APPLIED,
+    ]
+    axes = axes_of(recorded, rejected)
+    assert axes.latest_operation_settled
+    assert axes.history is WriteHistoryOutcome.UNKNOWN
+    assert axes.idempotency_window is IdempotencyWindow.OPEN
+    assert axes.budget_remaining
+    assert derive_resolution(axes).resolution is ActionResolution.IN_DOUBT
+    assert not write_permitted(axes)
+    resend = replace(ATTEMPT, attempt_id="a3", attempt_number=3, intent_at=rejected.runtime_time)
+    no_step(
+        recorded, RecordDispatchIntent(TOKEN, resend), RefusalCode.WRITE_NOT_PERMITTED, rejected
+    )
+
+
+def test_st17_same_key_intent_is_refused_after_guard_7_aborts_latest_resend() -> None:
+    """G-W still stops a resend when the latest attempt was aborted after guard 7 refused it."""
+    planned, context = _plan_resend()
+    sent, _ = step(planned, RecordSendStarted(TOKEN, "a2"), EventType.SEND_STARTED, context)
+    context = replace(context, runtime_time=106)
+    third = replace(ATTEMPT, attempt_id="a3", attempt_number=3, intent_at=106)
+    planned, event = step(
+        sent, RecordDispatchIntent(TOKEN, third), EventType.DISPATCH_INTENT_RECORDED, context
+    )
+    assert event.detail == EventDetail(
+        3, DecisionKind.RETRY_SAME_OPERATION_KEY, ReasonCode.UNKNOWN_IDEMPOTENCY_WINDOW_OPEN
+    )
+    rejected = snapshot(
+        record(
+            "resend-rejected-after-third-intent",
+            EvidenceKind.TARGET_RESPONSE,
+            EvidenceAssertion.REJECTED_DEFINITIVE,
+            earliest=107,
+            latest=107,
+            value="a2",
+        ),
+        at=107,
+    )
+    recorded, _ = step(planned, RecordEvaluation(), EventType.EVALUATION_RECORDED, rejected)
+    assert recorded.attempts[0].assessment.outcome is AttemptOutcome.UNKNOWN
+    assert recorded.attempts[1].assessment == NO_APPLY
+    no_step(recorded, RecordSendStarted(TOKEN, "a3"), RefusalCode.WRITE_NOT_PERMITTED, rejected)
+    aborted, _ = step(recorded, RecordSendAborted(TOKEN, "a3"), EventType.SEND_ABORTED, rejected)
+    assert aborted.attempts[-1].send is SendState.ABORTED
+    fourth = replace(third, attempt_id="a4", attempt_number=4, intent_at=rejected.runtime_time)
+    no_step(aborted, RecordDispatchIntent(TOKEN, fourth), RefusalCode.WRITE_NOT_PERMITTED, rejected)
+
+
+def test_st17_can_resend_new_operation_after_earlier_operation_is_rejected() -> None:
+    """A definitive rejection only stops resends of the operation it settled."""
+    context = snapshot(REJECTED, at=170)
+    rejected, _ = step(sending(), RecordEvaluation(), EventType.EVALUATION_RECORDED, context)
+    assert rejected.attempts[0].assessment == NO_APPLY
+    assert axes_of(rejected, context).history is WriteHistoryOutcome.ALL_CONFIRMED_NOT_APPLIED
+    second = replace(
+        ATTEMPT,
+        attempt_id="a2",
+        attempt_number=2,
+        operation_key="new-operation",
+        intent_at=170,
+        expires_at=220,
+    )
+    planned, event = step(
+        rejected, RecordDispatchIntent(TOKEN, second), EventType.DISPATCH_INTENT_RECORDED, context
+    )
+    assert event.detail == EventDetail(
+        2, DecisionKind.NEW_ATTEMPT, ReasonCode.ALL_CONFIRMED_NOT_APPLIED_RETRY_PERMITTED
+    )
+    sent, _ = step(planned, RecordSendStarted(TOKEN, "a2"), EventType.SEND_STARTED, context)
+    assert sent.attempts[1].assessment.outcome is AttemptOutcome.UNKNOWN
+    context = replace(context, runtime_time=171)
+    axes = axes_of(sent, context)
+    assert axes.retry_safety is RetrySafety.IDEMPOTENT_WITH_KEY
+    assert axes.idempotency_window is IdempotencyWindow.OPEN
+    third = replace(second, attempt_id="a3", attempt_number=3, intent_at=context.runtime_time)
+    planned, event = step(
+        sent, RecordDispatchIntent(TOKEN, third), EventType.DISPATCH_INTENT_RECORDED, context
+    )
+    assert event.detail == EventDetail(
+        3, DecisionKind.RETRY_SAME_OPERATION_KEY, ReasonCode.UNKNOWN_IDEMPOTENCY_WINDOW_OPEN
+    )
+    step(planned, RecordSendStarted(TOKEN, "a3"), EventType.SEND_STARTED, context)
 
 
 def test_new_attempt_after_definitive_rejection() -> None:

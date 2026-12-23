@@ -25,6 +25,7 @@ from actraforge.domain import (
     ConstantSource,
     Correlation,
     CorrelationKind,
+    DeliveryStatus,
     EffectGoal,
     EventType,
     EvidenceAssertion,
@@ -74,11 +75,13 @@ from actraforge.domain import (
     apply,
     axes_of,
     canonical_object,
+    derive_resolution,
+    write_permitted,
+)
+from actraforge.domain.state_machine import (
     check_state,
     derive_event,
-    derive_resolution,
     evaluation_of,
-    write_permitted,
 )
 
 TENANT = "tenant"
@@ -380,6 +383,8 @@ def _invariants(
         assert write_permitted(axes), "ST-3"
         _check_current(before, context, "ST-3")
         _check_current(after, context, "ST-15")
+        start = apply(after, RecordSendStarted(command.token, command.attempt.attempt_id), context)
+        assert start.event is not None, f"ST-17: send start returned {start.code}"
     assert before.claim_token is None or after.claim_token == before.claim_token, "ST-4"
     assert len(after.attempts) >= len(before.attempts), "ST-5"
     for old, new in zip(before.attempts, after.attempts, strict=False):
@@ -543,7 +548,7 @@ def _run_sequence(
 
 @pytest.mark.parametrize("kind", list(ActionKind))
 @pytest.mark.parametrize("safety", list(RetrySafety))
-def test_append_only_commands_keep_st1_through_st16_and_replay(
+def test_append_only_commands_keep_st1_through_st17_and_replay(
     kind: ActionKind, safety: RetrySafety
 ) -> None:
     definition = replace(
@@ -572,3 +577,65 @@ def test_append_only_commands_keep_st1_through_st16_and_replay(
         EvidenceKind.STATE_READ if kind is ActionKind.STATE else EvidenceKind.EFFECT_EVENT
     )
     assert post_send_evidence[goal_evidence] > 0
+
+
+@pytest.mark.parametrize("kind", list(ActionKind))
+def test_st17_generated_resend_rejection_refuses_a_third_intent(kind: ActionKind) -> None:
+    """Reach a rejected resend with an earlier unknown attempt for each action kind."""
+    definition = replace(
+        DEFINITION,
+        action_kind=kind,
+        goal=DEFINITION.goal if kind is ActionKind.STATE else EffectGoal("device.restart"),
+    )
+    refusals: Counter[RefusalCode] = Counter()
+
+    @settings(max_examples=125)
+    @given(data=st.data(), resend_delay=st.integers(1, 30), response_delay=st.integers(0, 30))
+    def generated(data: DataObject, resend_delay: int, response_delay: int) -> None:
+        state = admit(TENANT, ACTION, definition, PROFILE, PAYLOAD, 100).state
+        context = TransitionContext(definition, PROFILE, PAYLOAD, (), 0, 100)
+        first = AttemptRecord("attempt-1", ACTION, 1, "operation-1", 100, None, HASH)
+        second = replace(
+            first, attempt_id="attempt-2", attempt_number=2, intent_at=100 + resend_delay
+        )
+        for command, at in (
+            (RequestStart(), 100),
+            (Claim("owner"), 100),
+            (RecordDispatchIntent("owner", first), first.intent_at),
+            (RecordSendStarted("owner", first.attempt_id), first.intent_at),
+            (RecordDispatchIntent("owner", second), second.intent_at),
+            (RecordSendStarted("owner", second.attempt_id), second.intent_at),
+        ):
+            context = replace(context, runtime_time=at)
+            result = apply(state, command, context)
+            _invariants(state, command, context, result)
+            assert result.event is not None
+            state = result.state
+
+        context = _append_evidence(
+            data, state, replace(context, runtime_time=second.intent_at + response_delay)
+        )
+        evaluation = RecordEvaluation()
+        result = apply(state, evaluation, context)
+        _invariants(state, evaluation, context, result)
+        state = result.state
+        if (
+            state.attempts[0].assessment.outcome is not AttemptOutcome.UNKNOWN
+            or state.attempts[1].assessment.outcome is not AttemptOutcome.CONFIRMED_NOT_APPLIED
+            or state.attempts[1].assessment.delivery is not DeliveryStatus.REJECTED
+        ):
+            return
+
+        third = replace(
+            second, attempt_id="attempt-3", attempt_number=3, intent_at=context.runtime_time
+        )
+        intent = RecordDispatchIntent("owner", third)
+        result = apply(state, intent, context)
+        _invariants(state, intent, context, result)
+        assert result.code is RefusalCode.WRITE_NOT_PERMITTED, "ST-17: G-W must refuse the resend"
+        refusals[result.code] += 1
+
+    generated()
+    refused = refusals[RefusalCode.WRITE_NOT_PERMITTED]
+    print(f"property {kind.value}: {refused} intents refused after a definitive resend rejection")
+    assert refused > 0
