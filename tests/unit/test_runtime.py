@@ -4,39 +4,50 @@ import asyncio
 import json
 import socket
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
 import httpx
+import psycopg
 import pytest
-from sqlalchemy.exc import OperationalError
+from psycopg import errors as pg_errors
+from sqlalchemy import create_engine
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
-from temporalio import workflow
+from temporalio import activity, workflow
 from temporalio.exceptions import ApplicationError
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
 
 from actraforge.application.ports import SendDeadline, TargetAdapter
 from actraforge.domain import (
+    ActionResolution,
     AttemptRecord,
     Claim,
     Command,
     DecisionKind,
     DispatchPlan,
     DispatchStep,
+    EvidenceRecord,
+    FinishedStep,
     NextStepError,
     NoChangeCode,
     Principal,
     PrincipalKind,
+    ReconcileStep,
     RecordDispatchIntent,
+    RecordSendAborted,
     RecordSendStarted,
     RefusalCode,
     RequestStart,
     ResourceKey,
     RunPolicy,
     RunProgress,
+    StartSendStep,
     TransitionContext,
     admit,
     apply,
@@ -66,6 +77,7 @@ from actraforge.infrastructure.temporal.activities import (
     ClaimContentionError,
     ClockRegressionError,
     RequestHashMismatch,
+    SendDefect,
     is_retryable,
     send_cutoff,
 )
@@ -158,6 +170,12 @@ def test_worker_environment_requires_target_tenant(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ACTRAFORGE_TARGET_CREDENTIAL", "credential")
     monkeypatch.delenv("ACTRAFORGE_TARGET_TENANT", raising=False)
     with pytest.raises(KeyError, match="ACTRAFORGE_TARGET_TENANT"):
+        asyncio.run(run_worker())
+
+
+def test_worker_environment_rejects_empty_target_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACTRAFORGE_TARGET_TENANT", "")
+    with pytest.raises(ValueError, match="ACTRAFORGE_TARGET_TENANT must not be empty"):
         asyncio.run(run_worker())
 
 
@@ -276,6 +294,7 @@ def test_activity_error_classes_follow_the_adr_retry_table() -> None:
         EvidenceTenantMismatch: False,
         IngestionError: False,
         RequestHashMismatch: False,
+        SendDefect: False,
     }
     for kind, retryable in expected.items():
         assert kind.__dict__["retryable"] is retryable
@@ -288,6 +307,19 @@ def test_activity_error_classes_follow_the_adr_retry_table() -> None:
         pass
 
     assert not is_retryable(DerivedClockSkew())
+
+
+@pytest.mark.parametrize("error_type", [pg_errors.LockNotAvailable, pg_errors.QueryCanceled])
+def test_postgresql_timeouts_are_retryable_as_raised_by_sqlalchemy(
+    error_type: type[psycopg.OperationalError],
+) -> None:
+    original = error_type()
+    dialect = create_engine("postgresql+psycopg://").dialect
+    wrapped = DBAPIError.instance("SELECT 1", (), original, psycopg.Error, dialect=dialect)
+    assert type(wrapped) is OperationalError
+    assert wrapped.orig is original
+    assert is_retryable(wrapped)
+    assert is_retryable(original)
 
 
 def _pending_scope() -> CommandScope:
@@ -370,7 +402,124 @@ def test_send_start_clock_regression_returns_unapplied_sequence(
 
 
 @pytest.mark.parametrize(
-    "error", [None, EvidenceIdConflict, EvidenceTenantMismatch, codec.CodecError]
+    "code", [code for code in RefusalCode if code is not RefusalCode.CLOCK_REGRESSION]
+)
+def test_refused_send_start_does_not_write_even_with_true_chooser_value(
+    code: RefusalCode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope = _pending_scope()
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = _RENDERING
+    factory = Mock(return_value=adapter)
+    ingest = Mock()
+
+    def transact(
+        sessions: object, tenant: str, action: str, chooser: CommandChooser[bool], **kwargs: object
+    ) -> CommandResult[bool]:
+        command, value = chooser(scope)
+        assert command == RecordSendStarted(_TOKEN, "attempt")
+        assert value is True
+        # The repository carries the chooser's value even when applying its command was refused.
+        return CommandResult(
+            CommandOutcome.REFUSED,
+            scope.state.sequence,
+            refusal_code=code,
+            runtime_time=scope.context.runtime_time,
+            value=value,
+        )
+
+    monkeypatch.setattr(Activities, "_read", lambda *_: scope.stored)
+    monkeypatch.setattr(Activities, "_ingest", ingest)
+    monkeypatch.setattr(activities, "_grant", lambda _: True)
+    monkeypatch.setattr(activities, "run_command", transact)
+    request = SendInput(RunInput(_ACTION, _TOKEN, scope.state.sequence), "attempt")
+
+    result = loads(_activities(factory).send(dumps(request)), ActivityResult)
+
+    adapter.write.assert_not_called()
+    factory.assert_called_once_with(None)
+    ingest.assert_not_called()
+    assert result == ActivityResult(StepStatus.CURRENT, scope.state.sequence)
+
+
+@pytest.mark.parametrize("failure", ["attempt-lookup", "cutoff"])
+def test_pre_start_programming_errors_are_non_retryable_send_defects(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope = _pending_scope()
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = _RENDERING
+    factory = Mock(return_value=adapter)
+    transaction = Mock()
+    ingest = Mock()
+    cutoff = Mock(side_effect=ValueError("A resend requires a declared idempotency window"))
+    monkeypatch.setattr(Activities, "_read", lambda *_: scope.stored)
+    monkeypatch.setattr(Activities, "_ingest", ingest)
+    monkeypatch.setattr(activities, "run_command", transaction)
+    monkeypatch.setattr(activities, "send_cutoff", cutoff)
+
+    attempt_id = "missing" if failure == "attempt-lookup" else "attempt"
+    request = SendInput(RunInput(_ACTION, _TOKEN, scope.state.sequence), attempt_id)
+    with pytest.raises(ApplicationError) as caught:
+        _activities(factory).send(dumps(request))
+
+    assert caught.value.type == "SendDefect"
+    assert caught.value.non_retryable
+    if failure == "attempt-lookup":
+        factory.assert_not_called()
+        cutoff.assert_not_called()
+    else:
+        cutoff.assert_called_once()
+    transaction.assert_not_called()
+    adapter.write.assert_not_called()
+    ingest.assert_not_called()
+
+
+def test_interrupted_send_start_returns_no_sequence_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = _pending_scope()
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = _RENDERING
+    factory = Mock(return_value=adapter)
+    transaction = Mock(side_effect=OperationalError(None, None, psycopg.OperationalError()))
+    ingest = Mock()
+    monkeypatch.setattr(Activities, "_read", lambda *_: scope.stored)
+    monkeypatch.setattr(Activities, "_ingest", ingest)
+    monkeypatch.setattr(activities, "run_command", transaction)
+
+    request = SendInput(RunInput(_ACTION, _TOKEN, scope.state.sequence), "attempt")
+    result = loads(_activities(factory).send(dumps(request)), ActivityResult)
+
+    assert result == ActivityResult(StepStatus.CURRENT, None)
+    transaction.assert_called_once()
+    factory.assert_called_once_with(None)
+    adapter.write.assert_not_called()
+    ingest.assert_not_called()
+
+
+def test_database_failure_during_hash_mismatch_abort_still_fails_as_hash_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = _pending_scope()
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = canonical_object((("request", "changed"),))
+    transaction = Mock(side_effect=OperationalError(None, None, psycopg.OperationalError()))
+    monkeypatch.setattr(Activities, "_read", lambda *_: scope.stored)
+    monkeypatch.setattr(Activities, "_command", transaction)
+    run = RunInput(_ACTION, _TOKEN, scope.state.sequence)
+
+    with pytest.raises(ApplicationError) as caught:
+        _activities(Mock(return_value=adapter)).send(dumps(SendInput(run, "attempt")))
+
+    assert caught.value.type == "RequestHashMismatch"
+    assert caught.value.non_retryable
+    transaction.assert_called_once_with(run, RecordSendAborted(_TOKEN, "attempt"))
+    adapter.write.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error", [None, ClockSkewRefused, EvidenceIdConflict, EvidenceTenantMismatch, codec.CodecError]
 )
 def test_send_uses_pre_transaction_deadline_and_surfaces_post_write_defects(
     error: type[Exception] | None, monkeypatch: pytest.MonkeyPatch
@@ -421,6 +570,236 @@ def test_send_uses_pre_transaction_deadline_and_surfaces_post_write_defects(
     assert factory.call_args_list[-1].args == (SendDeadline(4.99, 4990, monotonic, wall_ms),)
     adapter.write.assert_called_once()
     ingest.assert_called_once()
+    assert cast(Mock, bound.on_skew_refused).call_count == (1 if error is ClockSkewRefused else 0)
+
+
+def test_resend_activity_deadline_uses_first_intent_for_the_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = _pending_scope()
+    first = scope.state.attempts[0].record
+    started = apply(scope.state, RecordSendStarted(_TOKEN, first.attempt_id), scope.context)
+    assert started.event is not None, started.code
+    runtime = replace(scope.context, runtime_time=594_000)
+    resend = replace(first, attempt_id="resend", attempt_number=2, intent_at=runtime.runtime_time)
+    intent = apply(started.state, RecordDispatchIntent(_TOKEN, resend), runtime)
+    assert intent.event is not None, intent.code
+
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = _RENDERING
+    factory = Mock(return_value=adapter)
+    monkeypatch.setattr(Activities, "_read", lambda *_: replace(scope.stored, state=intent.state))
+    monkeypatch.setattr(Activities, "_ingest", Mock())
+    monkeypatch.setattr(activities, "_grant", lambda _: True)
+
+    def transact(
+        sessions: object,
+        tenant: str,
+        action: str,
+        command: Command | CommandChooser[bool],
+        **kwargs: object,
+    ) -> CommandResult[bool]:
+        if not callable(command):
+            return CommandResult(CommandOutcome.APPLIED, intent.state.sequence + 2)
+        selected, value = command(replace(scope, state=intent.state, context=runtime))
+        assert selected == RecordSendStarted(_TOKEN, resend.attempt_id)
+        transition = apply(intent.state, selected, runtime)
+        assert transition.event is not None, transition.code
+        return CommandResult(
+            CommandOutcome.APPLIED,
+            transition.state.sequence,
+            runtime_time=runtime.runtime_time,
+            value=value,
+        )
+
+    monkeypatch.setattr(activities, "run_command", transact)
+    bound = _activities(factory)
+    request = SendInput(RunInput(_ACTION, _TOKEN, intent.state.sequence), resend.attempt_id)
+    assert loads(bound.send(dumps(request)), ActivityResult).applied
+
+    # The first intent at 1000 ms gives a cutoff of 595900 ms, 1900 ms after database time.
+    factory.assert_called_with(SendDeadline(2.9, 2900, bound.monotonic, bound.wall_ms))
+    adapter.write.assert_called_once()
+
+
+type _StartedSend = tuple[Activities, SendInput, Mock, Mock]
+
+
+@pytest.fixture
+def started_send(monkeypatch: pytest.MonkeyPatch) -> _StartedSend:
+    scope = _pending_scope()
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = _RENDERING
+    adapter.write.return_value = Mock(spec=EvidenceRecord)
+    transaction = Mock(
+        return_value=CommandResult(
+            CommandOutcome.APPLIED, scope.state.sequence + 1, runtime_time=1000, value=True
+        )
+    )
+    monkeypatch.setattr(Activities, "_read", lambda *_: scope.stored)
+    monkeypatch.setattr(activities, "run_command", transaction)
+    request = SendInput(RunInput(_ACTION, _TOKEN, scope.state.sequence), "attempt")
+    return _activities(Mock(return_value=adapter)), request, adapter, transaction
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["retry-limit", "deadline-after-ingest", "non-retryable"],
+)
+def test_send_persistence_returns_lost_result_without_evaluation(
+    failure: str, started_send: _StartedSend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bound, request, adapter, transaction = started_send
+    clock = Mock(return_value=1.0)
+    sleep = Mock()
+    ingest = Mock()
+    match failure:
+        case "retry-limit":
+            ingest.side_effect = OperationalError(None, None, psycopg.OperationalError())
+        case "deadline-after-ingest":
+
+            def finish_at_deadline(*args: object) -> None:
+                clock.return_value = 41.0
+
+            ingest.side_effect = finish_at_deadline
+        case "non-retryable":
+            ingest.side_effect = IngestionError()
+    monkeypatch.setattr(Activities, "_ingest", ingest)
+    monkeypatch.setattr(activities, "time", SimpleNamespace(sleep=sleep))
+
+    result = loads(replace(bound, monotonic=clock).send(dumps(request)), ActivityResult)
+
+    transaction.assert_called_once()
+    assert ingest.call_count == (6 if failure == "retry-limit" else 1)
+    assert [call.args for call in sleep.call_args_list] == (
+        [(0.2,)] * 5 if failure == "retry-limit" else []
+    )
+    adapter.write.assert_called_once()
+    assert result == ActivityResult(StepStatus.CURRENT, None, applied=True, command_committed=True)
+
+
+def test_lost_send_result_reconciles_without_resending(
+    started_send: _StartedSend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bound, request, adapter, transaction = started_send
+    assert request.run.sequence is not None
+    sequence = request.run.sequence
+    claim_sequence = sequence - 1
+    ingest = Mock(side_effect=IngestionError())
+    monkeypatch.setattr(Activities, "_ingest", ingest)
+    monkeypatch.setattr(workflow, "uuid4", lambda: _TOKEN)
+    calls = iter(["claim", "step", "step", "send", "step", "step", "reconcile", "observe", "step"])
+
+    async def execute(name: str, encoded: str, **kwargs: object) -> str:
+        assert name == next(calls)
+        if name == "send":
+            assert loads(encoded, SendInput) == request
+            result = bound.send(encoded)
+            assert loads(result, ActivityResult) == ActivityResult(
+                StepStatus.CURRENT, None, applied=True, command_committed=True
+            )
+            return result
+        if name == "claim":
+            assert loads(encoded, RunInput) == replace(request.run, sequence=None)
+            return dumps(ActivityResult(StepStatus.CURRENT, claim_sequence, applied=True))
+        if name in {"reconcile", "observe"}:
+            run = loads(encoded, RunInput)
+            assert run == replace(request.run, sequence=sequence + 1)
+            return dumps(ActivityResult(StepStatus.CURRENT, sequence + 1))
+        assert name == "step"
+        step = loads(encoded, StepInput)
+        if step.progress == RunProgress():
+            assert step.run.sequence == claim_sequence
+            return dumps(
+                StepResult(
+                    ActivityResult(StepStatus.CURRENT, sequence, applied=True),
+                    DispatchStep(DispatchPlan(DecisionKind.DISPATCH)),
+                    request.attempt_id,
+                )
+            )
+        if step.progress.pending_send == request.attempt_id:
+            assert step.run.sequence == sequence
+            return dumps(
+                StepResult(ActivityResult(StepStatus.CURRENT, sequence), StartSendStep("attempt"))
+            )
+        if step.progress.observed:
+            return dumps(
+                StepResult(
+                    ActivityResult(StepStatus.CURRENT, sequence + 1),
+                    FinishedStep(ActionResolution.VERIFIED),
+                )
+            )
+        assert step.progress == RunProgress(reconcile_due=True, after_send=True)
+        if step.run.sequence is None:
+            return dumps(StepResult(ActivityResult(StepStatus.STALE, sequence + 1)))
+        assert step.run.sequence == sequence + 1
+        return dumps(StepResult(ActivityResult(StepStatus.CURRENT, sequence + 1), ReconcileStep(0)))
+
+    async def sleep(_: object) -> None:
+        return
+
+    monkeypatch.setattr(workflow, "execute_activity", execute)
+    monkeypatch.setattr(workflow, "sleep", sleep)
+    asyncio.run(ActionWorkflow()._run(request.run.action))
+
+    assert next(calls, None) is None
+    adapter.write.assert_called_once()
+    transaction.assert_called_once()
+    ingest.assert_called_once()
+
+
+def test_send_persistence_budget_stops_at_forty_seconds_from_activity_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = _pending_scope()
+    now = 100.0
+    ingest_times: list[float] = []
+    sleeps: list[float] = []
+    evidence = Mock(spec=EvidenceRecord)
+    adapter = Mock(spec=TargetAdapter)
+    adapter.render.return_value = _RENDERING
+
+    def read(*args: object) -> StoredAction:
+        nonlocal now
+        now = 130.0
+        return scope.stored
+
+    def write(*args: object) -> EvidenceRecord:
+        nonlocal now
+        now = 139.75
+        return evidence
+
+    def ingest(*args: object) -> None:
+        nonlocal now
+        ingest_times.append(now)
+        now += 0.125
+        raise OperationalError(None, None, psycopg.OperationalError())
+
+    def sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    adapter.write.side_effect = write
+    transaction = Mock(
+        return_value=CommandResult(
+            CommandOutcome.APPLIED, scope.state.sequence + 1, runtime_time=1000, value=True
+        )
+    )
+    monkeypatch.setattr(Activities, "_read", read)
+    monkeypatch.setattr(Activities, "_ingest", ingest)
+    monkeypatch.setattr(activities, "run_command", transaction)
+    monkeypatch.setattr(activities, "time", SimpleNamespace(sleep=sleep))
+
+    request = SendInput(RunInput(_ACTION, _TOKEN, scope.state.sequence), "attempt")
+    result = loads(_activities(lambda _: adapter, lambda: now).send(dumps(request)), ActivityResult)
+
+    assert now == 140.0
+    assert sleeps == [0.125]
+    assert ingest_times == [139.75]
+    assert result == ActivityResult(StepStatus.CURRENT, None, applied=True, command_committed=True)
+    transaction.assert_called_once()
+    adapter.write.assert_called_once()
 
 
 def test_resend_step_result_omits_the_stored_operation_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -507,6 +886,33 @@ def test_worker_clock_refuses_skew_in_either_direction(
             worker.check_clock(sessions, lambda: 100.0)
     else:
         worker.check_clock(sessions, lambda: 100.0)
+
+
+def test_worker_registers_activities_with_thread_cancellation_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_type = Mock()
+    monkeypatch.setattr(worker, "Worker", worker_type)
+    monkeypatch.setattr(worker, "check_clock", Mock())
+
+    async def create() -> None:
+        with ThreadPoolExecutor() as executor:
+            worker.create_worker(
+                Mock(),
+                session_factory=Mock(),
+                definitions=load_definitions(DEFINITIONS_FILE),
+                adapter_factory=Mock(),
+                activity_executor=executor,
+            )
+
+    asyncio.run(create())
+
+    worker_type.assert_called_once()
+    registered = worker_type.call_args.kwargs["activities"]
+    assert registered
+    for handler in registered:
+        definition = activity._Definition.must_from_callable(handler)
+        assert definition.no_thread_cancel_exception, definition.name
 
 
 def test_workflow_loads_in_temporal_sandbox() -> None:

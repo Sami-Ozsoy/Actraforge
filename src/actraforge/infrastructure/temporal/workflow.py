@@ -134,7 +134,10 @@ class ActionWorkflow:
                             SendInput(RunInput(action, token, sequence), attempt_id)
                         )
                         applied = result.applied
-                        advanced = result.status is StepStatus.CURRENT or applied
+                        # A pre-start infrastructure failure returns neither an effect nor a fence.
+                        advanced = applied or (
+                            result.status is StepStatus.CURRENT and result.sequence is not None
+                        )
                     case EvaluateStep() | SealStep() | AbortSendStep() | DispatchStep():
                         advanced = applied
                     case None:

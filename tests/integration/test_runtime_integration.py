@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import time
+from base64 import b64decode
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -18,7 +19,13 @@ import pytest
 from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 from temporalio import activity
-from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError, WorkflowHandle
+from temporalio.client import (
+    Client,
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+    WorkflowHandle,
+    WorkflowHistory,
+)
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.worker import Worker
 
@@ -211,7 +218,7 @@ class _Runtime:
         monotonic: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         factory: Callable[[SendDeadline | None], TargetAdapter] | None = None,
-    ) -> AsyncIterator[None]:
+    ) -> AsyncIterator[Worker]:
         with ThreadPoolExecutor(max_workers=8) as executor:
             worker = create_worker(
                 self.temporal,
@@ -224,7 +231,7 @@ class _Runtime:
                 activity_executor=executor,
             )
             async with worker:
-                yield
+                yield worker
 
     async def get(self, action_id: str, headers: dict[str, str] = HEADERS) -> httpx.Response:
         return await self.api.get(f"/v1/actions/{action_id}", headers=headers)
@@ -301,6 +308,39 @@ def assert_published_row(
     assert sum(entry.kind is TruthKind.WRITE_ACCEPTED for entry in truth.truth) == deliveries
 
 
+def _history_contains(node: object, needle: bytes) -> bool:
+    if isinstance(node, dict):
+        return any(
+            needle in name.encode() or _history_contains(value, needle)
+            for name, value in node.items()
+        )
+    if isinstance(node, list):
+        return any(_history_contains(value, needle) for value in node)
+    if isinstance(node, str):
+        if needle in node.encode():
+            return True
+        try:
+            # Protobuf JSON represents payload data and other bytes fields as base64.
+            return needle in b64decode(node, validate=True)
+        except ValueError:
+            return False
+    return False
+
+
+def _assert_history_omits_operation_keys(history: WorkflowHistory, result: DriverResult) -> None:
+    encoded = history.to_json()
+    events = json.loads(encoded)
+    start = history.events[0].workflow_execution_started_event_attributes
+    (workflow_input,) = start.input.payloads
+    # The same search must find the execution input, which only appears encoded.
+    assert workflow_input.data
+    assert workflow_input.data not in encoded.encode()
+    assert _history_contains(events, workflow_input.data)
+    assert result.state.attempts
+    for attempt in result.state.attempts:
+        assert not _history_contains(events, attempt.record.operation_key.encode())
+
+
 @pytest.mark.parametrize(
     ("fault", "writes", "deliveries"),
     [
@@ -342,11 +382,7 @@ def test_published_rows_through_api(
                 attempt.send is SendState.SENDING for attempt in result.state.attempts
             )
             assert all(send.retry_policy.maximum_attempts == 1 for send in sends)
-            for attempt in result.state.attempts:
-                key = attempt.record.operation_key.encode()
-                for event in history.events:
-                    completion = event.activity_task_completed_event_attributes
-                    assert all(key not in payload.data for payload in completion.result.payloads)
+            _assert_history_omits_operation_keys(history, result)
 
     asyncio.run(run())
 
@@ -408,6 +444,101 @@ def test_evidence_ids_survive_worker_restart_mid_action(isolated_db_engine: Engi
             assert len(after) > len(before)
             assert len(set(after)) == len(after)
             assert all(UUID(value).version == 4 for value in after)
+            result = runtime.stored(action_id)
+            assert_published_row(
+                result,
+                await runtime.target.truth(),
+                writes=1,
+                deliveries=1,
+                tenant=runtime.tenant,
+            )
+            _assert_history_omits_operation_keys(await handle.fetch_history(), result)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("activity_name", ["reconcile", "send"])
+def test_worker_shutdown_drains_running_activity(
+    isolated_db_engine: Engine, activity_name: str
+) -> None:
+    async def run() -> None:
+        async with _runtime(isolated_db_engine) as runtime:
+            loop = asyncio.get_running_loop()
+            entered: asyncio.Queue[str] = asyncio.Queue()
+            shutdown_received = asyncio.Event()
+            release = Event()
+            errors: list[BaseException] = []
+            base = runtime.adapter_factory(time.time)
+
+            def hold_response[**P, T](exchange: Callable[P, T]) -> Callable[P, T]:
+                def blocked(*args: P.args, **kwargs: P.kwargs) -> T:
+                    try:
+                        # Keep the activity in the adapter after the wire exchange.
+                        response = exchange(*args, **kwargs)
+                        loop.call_soon_threadsafe(entered.put_nowait, activity.info().activity_id)
+                        activity.wait_for_cancelled_sync(timeout=10)
+                        details = activity.cancellation_details()
+                        assert details is not None
+                        assert details.worker_shutdown
+                        loop.call_soon_threadsafe(shutdown_received.set)
+                        assert release.wait(timeout=10), "The test did not release the adapter"
+                        return response
+                    except BaseException as error:
+                        errors.append(error)
+                        loop.call_soon_threadsafe(shutdown_received.set)
+                        raise
+
+                return blocked
+
+            def factory(deadline: SendDeadline | None) -> TargetAdapter:
+                adapter = base(deadline)
+                proxy = Mock(spec=TargetAdapter, wraps=adapter)
+                if activity_name == "reconcile":
+                    proxy.operation_status.side_effect = hold_response(adapter.operation_status)
+                else:
+                    proxy.write.side_effect = hold_response(adapter.write)
+                return cast(TargetAdapter, proxy)
+
+            async with runtime.worker(factory=factory) as worker:
+                shutdown: asyncio.Task[None] | None = None
+                try:
+                    action_id, handle = await runtime.admit()
+                    activity_id = await asyncio.wait_for(entered.get(), 15)
+                    shutdown = asyncio.create_task(worker.shutdown())
+                    await asyncio.wait_for(shutdown_received.wait(), 12)
+                    assert not errors, errors
+                    assert not shutdown.done()
+                finally:
+                    release.set()
+                    if shutdown is not None:
+                        await asyncio.wait_for(shutdown, 15)
+
+            assert not errors, errors
+            assert (await handle.describe()).status is WorkflowExecutionStatus.RUNNING
+
+            async with runtime.worker():
+                await asyncio.wait_for(handle.result(), 15)
+            assert (await handle.describe()).status is WorkflowExecutionStatus.COMPLETED
+            history = await handle.fetch_history()
+            (schedule,) = (
+                event
+                for event in history.events
+                if event.activity_task_scheduled_event_attributes.activity_id == activity_id
+            )
+            assert schedule.activity_task_scheduled_event_attributes.activity_type.name == (
+                activity_name
+            )
+            (start,) = (
+                event
+                for event in history.events
+                if event.activity_task_started_event_attributes.scheduled_event_id
+                == schedule.event_id
+            )
+            assert start.activity_task_started_event_attributes.attempt == 1
+            assert any(
+                event.activity_task_completed_event_attributes.started_event_id == start.event_id
+                for event in history.events
+            )
             assert_published_row(
                 runtime.stored(action_id),
                 await runtime.target.truth(),
@@ -548,6 +679,8 @@ def test_send_rechecks_the_committed_intent(isolated_db_engine: Engine, failure:
                 assert not send.applied
                 assert stored.resolution is ActionResolution.REJECTED
                 assert stored.state.rejection is RejectionReason.AUTHORIZATION_DENIED
+            else:
+                _assert_history_omits_operation_keys(await handle.fetch_history(), stored)
 
     asyncio.run(run())
 

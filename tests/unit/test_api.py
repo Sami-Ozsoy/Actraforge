@@ -256,3 +256,12 @@ def test_environment_requires_target_tenant(monkeypatch: pytest.MonkeyPatch) -> 
         TestClient(api.app),
     ):
         pytest.fail("API started without a target tenant")
+
+
+def test_environment_rejects_empty_target_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACTRAFORGE_TARGET_TENANT", "")
+    with (
+        pytest.raises(ValueError, match="ACTRAFORGE_TARGET_TENANT must not be empty"),
+        TestClient(api.app),
+    ):
+        pytest.fail("API started with an empty target tenant")

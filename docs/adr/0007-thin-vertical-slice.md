@@ -1,6 +1,6 @@
 # ADR 0007 — Thin vertical slice: REST → PostgreSQL → Temporal → simulator
 
-- **Status:** Proposed, revision 9
+- **Status:** Accepted, revision 12
 - **Date:** 2026-12-23 (revision 2 the same day, after an independent review: send-time cutoff check,
   snapshot statement order, the pre-dispatch transaction's place, exact retry policies, simulator time,
   durable grants, network isolation, complete shortcut list; revision 3 after the second review:
@@ -20,7 +20,11 @@
   workflow, operation keys kept out of history, database timeouts below activity timeouts, one source
   for the target tenant, CI integration job; revision 9 after the review of that fix round: the smoke
   test's host-gateway probe must resolve, a static check of published ports, send defects before the
-  send start, nondeterminism excluded from "fails the workflow", a total time budget for `send`)
+  send start, nondeterminism excluded from "fails the workflow", a total time budget for `send`;
+  revision 10: the positive control of the host-gateway probe is a listener opened by the test; revision 11 after the
+  review of that fix round: activity cancellation at worker shutdown, workflow cancellation, the
+  `send` time budget stated as a target; revision 12: activities are never interrupted by an injected
+  cancellation exception, because libraries can turn it into another error at any point)
 
 ## Context
 
@@ -228,7 +232,8 @@ Tables (one Alembic migration):
      and the loop asks again.
   4. **Progress bound.** A counter of consecutive `stale` answers and command steps that were not applied
      is reset by any applied command, any completed effect activity (`reconcile`, `observe`, `send`) and
-     any timer, including one of 0 ms. Above 10 the workflow fails (S-6). This also bounds a refused
+     any timer, including one of 0 ms. A `send` that returns `applied = false` without a sequence did
+     not get as far as its start transaction's answer, so it counts as not applied and resets nothing. Above 10 the workflow fails (S-6). This also bounds a refused
      abort (`RUN_LOOP.md` §6).
 - **`send` activity** (the only write):
   1. Load the attempt and re-render the request from PostgreSQL; if its `target_request_hash` differs
@@ -285,7 +290,8 @@ Tables (one Alembic migration):
 - **Retry policies** (set where the workflow schedules each activity):
   - `send`: `maximum_attempts = 1`, `start_to_close_timeout = 60 s`. The activity keeps its own budget
     below that: step 5's database retries stop once 40 s have passed since the activity started (the
-    result is then lost), so with the 10 s statement timeout the activity ends within 60 s.
+    result is then lost). This is a target, not a guarantee: an operation started just before 40 s may
+    run several statements. If the 60 s pass, Temporal reports a timeout and the workflow reconciles.
   - `claim`, `step`, `reconcile`, `observe`: `maximum_attempts = 5`, initial interval 1 s, backoff 2,
     maximum interval 10 s, `start_to_close_timeout = 30 s`. Each is a transaction whose effect
     `next_step` re-derives; the expected `sequence` makes a late, timed-out instance apply nothing.
@@ -293,6 +299,18 @@ Tables (one Alembic migration):
     fails the workflow (S-6) instead of retrying the workflow task forever. A nondeterminism error is
     excluded: it keeps Temporal's default (the workflow task retries until a fixed worker is deployed),
     so a faulty deploy does not fail every running workflow (S-16).
+  - **Activities are not interrupted.** By default Temporal raises its `CancelledError` inside a running
+    activity thread, at any instruction, when a worker shuts down. A library in the middle of a call can
+    turn it into another error (a `ProgrammingError` or `StatementError` that looks like a defect) or
+    leave a transaction open. Every activity is therefore registered with
+    `no_thread_cancel_exception=True`. A worker that shuts down stops taking work and waits for its
+    running activities; their results are reported as usual. Their database and network timeouts bound
+    that wait in ordinary failures, not in every one (S-22). A worker that is killed instead loses them: Temporal times the activity out, then retries it, or, for
+    `send`, the workflow reconciles. In both cases nothing is classified as a defect because of a
+    shutdown.
+  - **Workflow cancellation** is not a feature of the slice (S-17) and nothing in it requests one. If an
+    operator cancels a workflow through Temporal itself, the run ends or goes on depending on where it
+    was, and the action can stay `RUNNING` without a run (S-6).
   - Database sessions of the worker set `lock_timeout` 5 s and `statement_timeout` 10 s, below every
     activity's `start_to_close_timeout`, so an activity that waits on a lock fails before Temporal
     gives up on it; the send-start transaction's own cutoff check remains the last guard.
@@ -379,9 +397,12 @@ and `worker` services of Compose end to end.
 - **Network isolation (smoke test, base Compose file).** From the `api` container: no connection to
   `simulator` on either port, and none to the host gateway (`host.docker.internal`, mapped to
   `host-gateway` by a smoke-only override so it resolves on Linux too; a name that does not resolve
-  fails the test) on the wire, control, Postgres or Temporal ports, while the api's own published
-  port is reachable there (positive control); the worker container can connect to `simulator:8081` (negative
-  control).
+  fails the test) on the wire, control, Postgres or Temporal ports. Positive control: the test opens
+  a listener on the host, on all interfaces and an ephemeral port, for the length of the probe only,
+  and the `api` container must reach it through the same name. It accepts and closes connections and
+  serves nothing. The api's published port cannot play this part: it is bound to `127.0.0.1`, which
+  containers cannot reach on Linux, and that binding stays. The worker container can connect to
+  `simulator:8081` (negative control).
 - **Send timing.** With an injected monotonic or wall clock (`create_worker(adapter, *, monotonic=…,
   wall=…)`, defaults `time.monotonic` and `time.time`) that jumps past the deadline (one test for each
   clock), the send activity sends nothing, the attempt stays
@@ -421,6 +442,7 @@ path to the target credential or to Temporal.
 | S-19 | `max_waits = 120` instead of `None` with continue-as-new (`RUN_LOOP.md` §6). | Long reconciliation stops (see S-6). | 9 |
 | S-20 | Grants seeded from configuration, keyed by principal id without the principal kind; removing one from the configuration does not revoke it. | A grant outlives its configuration line until revoked in the database. | 9 |
 | S-21 | The goal-resource snapshot reads all of the tenant's evidence for that resource; `evidence` and `lifecycle_event` are insert-only by code, not by database rules; no index for the S-6 query. | Snapshot cost grows with history; a faulty statement could rewrite evidence. | 8 |
+| S-22 | The worker process does not handle `SIGTERM`, so an ordinary container stop ends as a kill, not as a drained shutdown. A drained shutdown has no hard limit: name lookup is unbounded and a network partition can hold a database call past its server-side timeout. | Slower recovery (activity timeout, then retry or reconciliation); never a second write. | 8 |
 
 ### 11. Relation to ADR 0004 §5
 

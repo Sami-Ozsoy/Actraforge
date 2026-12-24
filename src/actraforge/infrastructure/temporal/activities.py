@@ -235,7 +235,7 @@ class Activities:
         if records:
             ingest(self.session_factory, run.action.tenant_id, records, wall_ms=self.wall_ms)
 
-    @activity.defn(name="claim")
+    @activity.defn(name="claim", no_thread_cancel_exception=True)
     @_map_errors
     def claim(self, encoded: str) -> str:
         """Claim the action, recognizing an earlier commit by the same run."""
@@ -285,7 +285,7 @@ class Activities:
         )
         return RecordDispatchIntent(token, attempt)
 
-    @activity.defn(name="step")
+    @activity.defn(name="step", no_thread_cancel_exception=True)
     @_map_errors
     def step(self, encoded: str) -> str:
         """Choose the next step and apply its command under the same lock."""
@@ -330,7 +330,7 @@ class Activities:
             return ActivityResult(StepStatus.STALE, state.sequence)
         return ActivityResult(StepStatus.CURRENT, state.sequence)
 
-    @activity.defn(name="reconcile")
+    @activity.defn(name="reconcile", no_thread_cancel_exception=True)
     @_map_errors
     def reconcile(self, encoded: str) -> str:
         """Query target operation evidence in first-attempt order and ingest it."""
@@ -351,7 +351,7 @@ class Activities:
         self._ingest(run, tuple(records))
         return dumps(result)
 
-    @activity.defn(name="observe")
+    @activity.defn(name="observe", no_thread_cancel_exception=True)
     @_map_errors
     def observe(self, encoded: str) -> str:
         """Read and ingest the goal state and record an evaluation."""
@@ -372,12 +372,17 @@ class Activities:
         self, run: RunInput, record: EvidenceRecord, deadline: float
     ) -> ActivityResult:
         for retry in range(6):
-            if retry:
-                time.sleep(0.2)
-            if self.monotonic() >= deadline:
+            remaining = deadline - self.monotonic()
+            if remaining <= 0:
                 break
+            if retry:
+                time.sleep(min(0.2, remaining))
+                if self.monotonic() >= deadline:
+                    break
             try:
                 self._ingest(run, (record,))
+                if self.monotonic() >= deadline:
+                    break
                 result: CommandResult[None] = self._command(run, RecordEvaluation())
                 return _result(result)
             except Exception as error:
@@ -387,7 +392,7 @@ class Activities:
                     break
         return ActivityResult(StepStatus.CURRENT, None, True)
 
-    @activity.defn(name="send")
+    @activity.defn(name="send", no_thread_cancel_exception=True)
     @_map_errors
     def send(self, encoded: str) -> str:
         """Re-render a recorded intent and send once after a committed send start."""
@@ -418,7 +423,9 @@ class Activities:
                     self._command(run, abort)
                 except Exception as error:
                     # Even when the abort cannot be confirmed, the hash mismatch ends the run.
-                    raise RequestHashMismatch("The request hash differs and abort failed") from error
+                    raise RequestHashMismatch(
+                        "The request hash differs and abort failed"
+                    ) from error
                 raise RequestHashMismatch("The re-rendered request does not match the intent")
 
             def choose(scope: CommandScope) -> tuple[Command, bool]:
@@ -438,7 +445,7 @@ class Activities:
             if type(error) is RequestHashMismatch:
                 raise
             if is_retryable(error):
-                # A commit error can leave the sequence unknown. Never write in that case.
+                # An interrupted send start can leave the sequence unknown. Never write then.
                 return dumps(ActivityResult(StepStatus.CURRENT, None))
             raise SendDefect() from error
         if start.refusal_code is RefusalCode.CLOCK_REGRESSION:

@@ -55,11 +55,14 @@ def make_adapter_factory(
 
 
 async def _run() -> None:
+    tenant = os.environ["ACTRAFORGE_TARGET_TENANT"]
+    if not tenant:
+        raise ValueError("ACTRAFORGE_TARGET_TENANT must not be empty")
     wall = time.time
     factory = make_adapter_factory(
         os.environ["ACTRAFORGE_TARGET_URL"],
         os.environ["ACTRAFORGE_TARGET_CREDENTIAL"],
-        os.environ["ACTRAFORGE_TARGET_TENANT"],
+        tenant,
         wall,
     )
     skew_refused = asyncio.Event()

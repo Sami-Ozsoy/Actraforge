@@ -256,6 +256,8 @@ def create_app(
 @asynccontextmanager
 async def _environment() -> AsyncIterator[_Services]:
     target_tenant = os.environ["ACTRAFORGE_TARGET_TENANT"]
+    if not target_tenant:
+        raise ValueError("ACTRAFORGE_TARGET_TENANT must not be empty")
     definitions = load_definitions(os.environ[DEFINITIONS_FILE_ENV])
     auth = load_auth(os.environ["ACTRAFORGE_AUTH_FILE"])
     address = os.environ.get(ADDRESS_ENV, DEFAULT_ADDRESS)

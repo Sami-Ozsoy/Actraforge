@@ -11,14 +11,18 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError, RetryState
 
 from actraforge.domain import (
+    AbortSendStep,
     ActionResolution,
     DecisionKind,
     DispatchPlan,
     DispatchStep,
+    EvaluateStep,
     FinishedStep,
     ReconcileStep,
     RunProgress,
+    SealStep,
     StartSendStep,
+    Step,
     WaitStep,
 )
 from actraforge.infrastructure.temporal import workflow as runtime
@@ -153,34 +157,61 @@ def test_send_failure_recovers_sequence_and_reconciles(monkeypatch: pytest.Monke
     [
         "RequestHashMismatch",
         "ClockSkewRefused",
+        "SendDefect",
         "EvidenceIdConflict",
         "EvidenceTenantMismatch",
         "CodecError",
     ],
 )
 def test_send_surfaces_fatal_failures(error_type: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    action = ActionInput("tenant", "action")
     error = _activity_error(error_type)
 
-    async def execute(*args: object, **kwargs: object) -> str:
-        raise error
+    async def execute(name: str, encoded: str, **kwargs: object) -> str:
+        match name:
+            case "claim":
+                return dumps(ActivityResult(StepStatus.CURRENT, 1, True))
+            case "step":
+                return dumps(
+                    StepResult(ActivityResult(StepStatus.CURRENT, 1), StartSendStep("attempt"))
+                )
+            case "send":
+                assert loads(encoded, SendInput).attempt_id == "attempt"
+                raise error
+            case _:
+                pytest.fail(f"Unexpected activity {name}")
 
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(workflow_id=action.workflow_id))
+    monkeypatch.setattr(workflow, "uuid4", lambda: UUID(int=1))
     monkeypatch.setattr(workflow, "execute_activity", execute)
     with pytest.raises(ActivityError) as caught:
-        asyncio.run(
-            runtime._send(SendInput(RunInput(ActionInput("tenant", "action"), "token"), "a"))
-        )
+        asyncio.run(runtime.ActionWorkflow().run(dumps(action)))
     assert caught.value is error
 
 
-def test_workflow_fails_after_eleven_stale_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "step",
+    [None, EvaluateStep(), SealStep(), AbortSendStep("attempt"), StartSendStep("attempt")],
+    ids=["stale", "refused-evaluate", "refused-seal", "refused-abort", "send-before-start"],
+)
+def test_workflow_fails_after_eleven_steps_without_progress(
+    step: Step | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     action = ActionInput("tenant", "action")
     seen: list[int | None] = []
 
     async def execute(name: str, encoded: str, **kwargs: object) -> str:
         if name == "claim":
             return dumps(ActivityResult(StepStatus.CURRENT, 1, True))
-        seen.append(loads(encoded, StepInput).run.sequence)
-        return dumps(StepResult(ActivityResult(StepStatus.STALE, len(seen) + 1)))
+        if name == "send":
+            assert isinstance(step, StartSendStep)
+            return dumps(ActivityResult(StepStatus.CURRENT, None))
+        assert name == "step"
+        sequence = loads(encoded, StepInput).run.sequence
+        seen.append(sequence)
+        if step is None or sequence is None:
+            return dumps(StepResult(ActivityResult(StepStatus.STALE, len(seen) + 1)))
+        return dumps(StepResult(ActivityResult(StepStatus.CURRENT, sequence), step))
 
     monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(workflow_id=action.workflow_id))
     monkeypatch.setattr(workflow, "uuid4", lambda: UUID(int=1))
@@ -188,21 +219,29 @@ def test_workflow_fails_after_eleven_stale_steps(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ApplicationError, match="made no progress") as caught:
         asyncio.run(runtime.ActionWorkflow().run(dumps(action)))
     assert caught.value.non_retryable
-    assert seen == list(range(1, 12))
+    if step is None:
+        assert seen == list(range(1, 12))
+    elif isinstance(step, StartSendStep):
+        assert seen == [1, None, 3, None, 5, None, 7, None, 9, None, 11]
+    else:
+        assert seen == [1] * 11
 
 
-@pytest.mark.parametrize("progress_kind", ["timer", "effect", "command"])
+@pytest.mark.parametrize("progress_kind", ["timer", "send", "refused-send", "reconcile", "command"])
 def test_each_kind_of_progress_resets_the_workflow_bound(
     progress_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     action = ActionInput("tenant", "action")
     stale = StepResult(ActivityResult(StepStatus.STALE, 1))
     current = ActivityResult(StepStatus.CURRENT, 1)
-    # A completed send can return without committing a command or running a timer.
+    # A completed send can lose its sequence after the write already started.
     # A rejection commits a command without applying the chosen dispatch step.
+    send_step = StepResult(current, StartSendStep("attempt"))
     progress = {
         "timer": StepResult(current, WaitStep(0)),
-        "effect": StepResult(current, StartSendStep("attempt")),
+        "send": send_step,
+        "refused-send": send_step,
+        "reconcile": StepResult(current, ReconcileStep(0)),
         "command": StepResult(
             ActivityResult(StepStatus.CURRENT, 2, command_committed=True),
             DispatchStep(DispatchPlan(DecisionKind.DISPATCH)),
@@ -223,6 +262,11 @@ def test_each_kind_of_progress_resets_the_workflow_bound(
                 return dumps(next(steps))
             case "send":
                 effects.append(name)
+                if progress_kind == "refused-send":
+                    return dumps(ActivityResult(StepStatus.CURRENT, 2))
+                return dumps(ActivityResult(StepStatus.CURRENT, None, applied=True))
+            case "reconcile" | "observe":
+                effects.append(name)
                 return dumps(current)
             case _:
                 pytest.fail(f"Unexpected activity {name}")
@@ -237,5 +281,40 @@ def test_each_kind_of_progress_resets_the_workflow_bound(
     with pytest.raises(ApplicationError, match="made no progress"):
         asyncio.run(runtime.ActionWorkflow().run(dumps(action)))
     assert steps_seen == 22
-    assert timers == ([timedelta(0)] if progress_kind == "timer" else [])
-    assert effects == (["send"] if progress_kind == "effect" else [])
+    assert timers == ([timedelta(0)] if progress_kind in {"timer", "reconcile"} else [])
+    assert effects == {
+        "send": ["send"],
+        "refused-send": ["send"],
+        "reconcile": ["reconcile", "observe"],
+    }.get(progress_kind, [])
+
+
+def test_workflow_leaves_nondeterminism_to_temporal(monkeypatch: pytest.MonkeyPatch) -> None:
+    action = ActionInput("tenant", "action")
+    error = workflow.NondeterminismError("injected replay failure")
+
+    async def execute(*args: object, **kwargs: object) -> str:
+        raise error
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(workflow_id=action.workflow_id))
+    monkeypatch.setattr(workflow, "uuid4", lambda: UUID(int=1))
+    monkeypatch.setattr(workflow, "execute_activity", execute)
+    with pytest.raises(workflow.NondeterminismError) as caught:
+        asyncio.run(runtime.ActionWorkflow().run(dumps(action)))
+    assert caught.value is error
+
+
+def test_workflow_converts_code_defects_to_non_retryable_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    action = ActionInput("tenant", "action")
+
+    def uuid4() -> UUID:
+        raise ValueError("injected workflow defect")
+
+    monkeypatch.setattr(workflow, "info", lambda: SimpleNamespace(workflow_id=action.workflow_id))
+    monkeypatch.setattr(workflow, "uuid4", uuid4)
+    with pytest.raises(ApplicationError) as caught:
+        asyncio.run(runtime.ActionWorkflow().run(dumps(action)))
+    assert caught.value.type == "ValueError"
+    assert caught.value.non_retryable
