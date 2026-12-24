@@ -5,7 +5,15 @@ description = "Reliable external actions for unreliable agents: runtime and test
 requires-python = ">=3.12"
 license = "Apache-2.0"
 readme = "README.md"
-dependencies = []
+dependencies = [
+    "alembic>=1.20.1,<2",
+    "fastapi>=0.168.4,<1",
+    "httpx>=0.29.0,<1",
+    "psycopg[binary]>=3.3.10,<4",
+    "sqlalchemy>=2.1.10,<3",
+    "temporalio>=1.38.0,<2",
+    "uvicorn>=0.58.0,<1",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -34,9 +42,12 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT", "N"]
 strict = true
 files = ["src", "tests", "lab"]
 python_version = "3.12"
+explicit_package_bases = true
+mypy_path = ["src", "tests", "tests/property", "tests/unit"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra --strict-markers --strict-config"
+markers = ["integration: requires opt-in external services"]
 xfail_strict = true

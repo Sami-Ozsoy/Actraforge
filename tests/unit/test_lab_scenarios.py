@@ -2,11 +2,12 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
+import actraforge.domain.run_loop as run_loop
 from actraforge.domain import (
     ActionKind,
     ActionResolution,
@@ -15,6 +16,7 @@ from actraforge.domain import (
     Command,
     DefinitionWarning,
     EffectGoal,
+    EventType,
     EvidenceAssertion,
     EvidenceKind,
     EvidenceRecord,
@@ -39,10 +41,12 @@ from actraforge.domain import (
     TransitionContext,
     TransitionResult,
     apply,
+    axes_of,
     definition_warnings,
     to_canonical,
     validate_definition,
     validate_profile,
+    write_permitted,
 )
 from lab.adapters.device import DeviceAdapter
 from lab.scenarios import driver as driver_module
@@ -70,6 +74,7 @@ from lab_support import (
     assert_truth,
     configure,
     run_scenario,
+    scenario_payload,
 )
 
 CONTRACT = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "SIMULATED_TARGET.md"
@@ -231,6 +236,53 @@ def test_apply_receives_complete_evidence_snapshot_in_ingestion_order(
         1,
         2,
     ]
+
+
+def test_context_reuses_snapshot_until_inputs_change() -> None:
+    world, driver, requested = configure(FULL_UPDATE, Scenario.CHANGE, ())
+    run = driver.start(FULL_UPDATE, scenario_payload(requested))
+    reads = run.query_goal()
+    assert reads
+
+    def check(
+        snapshot: tuple[EvidenceRecord, ...], previous: TransitionContext | None = None
+    ) -> TransitionContext:
+        context = driver_module._context(run)
+        assert context == TransitionContext(
+            run.definition,
+            run.adapter.profile,
+            run.payload,
+            snapshot,
+            len(run.evidence),
+            world.clock.now,
+        )
+        assert context is not previous
+        assert driver_module._context(run) is context
+        return context
+
+    empty = check(())
+    run.ingest(reads)
+    with_evidence = check(reads, empty)
+    run.record_evaluation()
+    assert driver_module._context(run) is with_evidence
+
+    state_without_attempt = run.state
+    assert run.dispatch() is not None
+    run.ingest(run.query_operations())
+    state_with_attempt = run.state
+    snapshot = tuple(run.evidence)
+    assert len(snapshot) > len(reads)
+
+    # Check both states against the same evidence and clock time.
+    run.state = state_without_attempt
+    without_attempt = check(reads)
+    run.state = state_with_attempt
+    with_attempt = check(snapshot, without_attempt)
+
+    world.clock.advance(1)
+    later = check(snapshot, with_attempt)
+    run.state = replace(run.state, tenant_id="other-tenant")
+    check((), later)
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -471,34 +523,96 @@ def test_send_start_refreshes_evaluation_and_retries_once(
     assert commands[first : first + 3] == [RecordSendStarted, RecordEvaluation, RecordSendStarted]
 
 
-@pytest.mark.parametrize("refused_command", [Seal, RecordSendStarted])
+@pytest.mark.parametrize(
+    ("refused_command", "refusal"),
+    [
+        (Seal, RefusalCode.CLAIM_TOKEN_MISMATCH),
+        (RecordSendStarted, RefusalCode.CLAIM_TOKEN_MISMATCH),
+        (RecordSendStarted, RefusalCode.WRITE_NOT_PERMITTED),
+    ],
+)
 def test_unexpected_refusal_raises_without_sending(
-    monkeypatch: pytest.MonkeyPatch, refused_command: type[Command]
+    monkeypatch: pytest.MonkeyPatch, refused_command: type[Command], refusal: RefusalCode
 ) -> None:
     world, driver, _ = configure(FULL_REBOOT, Scenario.REBOOT, ())
+    payload = to_canonical({"device": DEVICE})
+    run = driver.start(FULL_REBOOT, payload)
+    monkeypatch.setattr(driver_module.ActionDriver, "start", lambda *_: run)
 
     def refused(
         state: ActionState, command: Command, context: TransitionContext
     ) -> TransitionResult:
         if isinstance(command, refused_command):
-            return TransitionResult(state, None, RefusalCode.CLAIM_TOKEN_MISMATCH)
+            return TransitionResult(state, None, refusal)
         return apply(state, command, context)
 
     monkeypatch.setattr(driver_module, "apply", refused)
-    with pytest.raises(RuntimeError, match="CLAIM_TOKEN_MISMATCH"):
+    with pytest.raises(
+        RuntimeError, match=rf"{refused_command.__name__}.* returned {refusal.value}"
+    ):
+        driver.run(FULL_REBOOT, payload)
+    if refused_command is Seal:
+        assert run.state.sealed is None
+    else:
+        assert not world.truth.snapshot()
+
+
+def test_st17_abort_probe_raises_for_write_not_permitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    world, driver, _ = configure(FULL_REBOOT, Scenario.REBOOT, ())
+    contexts: list[TransitionContext] = []
+
+    def refused(
+        state: ActionState, command: Command, context: TransitionContext
+    ) -> TransitionResult:
+        if isinstance(command, RecordSendStarted):
+            contexts.append(context)
+            return TransitionResult(state, None, RefusalCode.WRITE_NOT_PERMITTED)
+        return apply(state, command, context)
+
+    monkeypatch.setattr(run_loop, "apply", refused)
+    monkeypatch.setattr(driver_module, "apply", refused)
+    with pytest.raises(RuntimeError, match=r"RecordSendStarted probe returned WRITE_NOT_PERMITTED"):
         driver.run(FULL_REBOOT, to_canonical({"device": DEVICE}))
+    assert len(contexts) == 2
+    assert contexts[0] is contexts[1]
     assert not world.truth.snapshot()
 
 
-def test_mixed_timeout_and_rejection_cannot_spin_on_refused_send_starts() -> None:
+def test_st17_dispatch_raises_for_write_not_permitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    world, driver, _ = configure(FULL_REBOOT, Scenario.REBOOT, ())
+    run = driver.start(FULL_REBOOT, to_canonical({"device": DEVICE}))
+
+    def refused(
+        state: ActionState, command: Command, context: TransitionContext
+    ) -> TransitionResult:
+        if isinstance(command, RecordSendStarted):
+            return TransitionResult(state, None, RefusalCode.WRITE_NOT_PERMITTED)
+        return apply(state, command, context)
+
+    monkeypatch.setattr(driver_module, "apply", refused)
+    with pytest.raises(RuntimeError, match=r"RecordSendStarted.* returned WRITE_NOT_PERMITTED"):
+        run.dispatch()
+    assert run.state.attempts[-1].send is SendState.INTENT
+    assert not world.truth.snapshot()
+
+
+def test_mixed_timeout_and_rejection_stops_resending_after_the_rejection() -> None:
     world, result, requested = run_scenario(
         FULL_UPDATE, Scenario.UNSUPPORTED, (WriteFault.LOSE_REQUEST, WriteFault.NONE), False
     )
-    first, second, *aborted = result.state.attempts
+    first, second = result.state.attempts
     assert first.send is second.send is SendState.SENDING
-    assert aborted
-    assert all(attempt.send is SendState.ABORTED for attempt in aborted)
-    assert len(aborted) <= 6
+    assert first.record.operation_key == second.record.operation_key
+    assert all(event.event_type is not EventType.SEND_ABORTED for event in result.events)
+    context = TransitionContext(
+        FULL_UPDATE,
+        FULL_PROFILE,
+        scenario_payload(requested),
+        result.evidence,
+        len(result.evidence),
+        world.clock.now,
+    )
+    assert not write_permitted(axes_of(result.state, context))
     assert result.resolution is ActionResolution.IN_DOUBT
     assert result.state.reservation is ReservationState.QUARANTINED
     assert_truth(world, FULL_UPDATE, result, requested)

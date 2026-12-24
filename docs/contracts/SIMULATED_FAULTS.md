@@ -1,6 +1,6 @@
 # Simulated faults
 
-Status: draft, revision 1 (2026-12-19, week 5; one independent review applied). Extends `SIMULATED_TARGET.md` with late and duplicated
+Status: draft, revision 2 (2026-12-22, week 6: the driver queries in every round; §8.3, §9 O-10 and §10 sharpened after the second review; revision 1 2026-12-19, week 5). Extends `SIMULATED_TARGET.md` with late and duplicated
 requests, offline devices, command expiry, snapshot reads, clock offset, fencing, targets that break
 their declarations, seeded plans and a stateful test harness. Everything in `SIMULATED_TARGET.md`
 still holds unless this document says otherwise. `FAILURE_TAXONOMY.md` lists the failures and points
@@ -160,11 +160,14 @@ Everything else is as in `SIMULATED_TARGET.md` §7. Neither definition gives a w
 
 - It sets `expires_at` of a new operation to `intent_at + command_expiry_ms` if declared; a same-key
   resend keeps the value.
-- Reconciliation after a write always queries status and events. Reconciliation after a poll wait
-  skips them for a `STATE` action whose history is `CONFIRMED_APPLIED`. Otherwise every round would bring
-  new applied evidence, which moves the reference point (`EVIDENCE_MODEL.md` §6.2) to just before the
-  read. A snapshot that lags by more than the wait would then never count, and the action would never
-  be verified.
+- Every reconciliation round queries status and events if the profile supports them, after a write
+  and after a poll wait alike (revision 2). The week 5 driver skipped them after a poll wait for a
+  confirmed `STATE` action, because every repeated confirmation moved the reference point and a lagging
+  snapshot then never counted. That was a decision rule outside the domain. `EVIDENCE_MODEL.md`
+  revision 5 fixed the cause, so the skip is gone, and every row of §8 now runs with a query in every
+  round. A test checks the case directly: the queue preset, scenario `change`, no faults, several
+  status records in the evidence, resolution `VERIFIED`; with the revision 4 reference point it ends
+  `IN_DOUBT` and unsealed.
 - The steps of a run are public (`ActionRun`), so that the harness (§10) can call them in any order.
   They add no decision: a dispatch after sealing is refused by the domain, not by the driver.
 
@@ -240,7 +243,10 @@ with `request_ms` and `response_ms` 5 and `snapshot_lag_ms` 100. The declared sk
 The first read after the write shows the state from before it. In C-01 the skew margin of the window
 keeps that read from counting. In C-02 the clock is further ahead than declared, and the old state passes
 for new. In C-03 the timestamps lie in the future, which is detected (`CLOCK_INCONSISTENT`). The usual
-`settle_ms` of 500 hides all of this, so the runs of §10 do not show that the margins are needed. The margin
+`settle_ms` of 500 hides the effect of the skew margin (C-01, C-02), so the runs of §10 do not show
+that this margin is needed; an inconsistent timestamp (C-03) is detected with any `settle_ms`. C-02 lies
+just above where the result changes: offsets from 101 to 198 still give `VERIFIED` in this world, 199
+and above `APPLIED_GOAL_NOT_MET` until the timestamps become inconsistent. The row claims no boundary. The margin
 of the expiry deadline has no effect in this lab at all: the target reports expiry and state by one and
 the same clock. That margin is checked by the unit tests of the domain only.
 
@@ -260,7 +266,7 @@ are checked after a drain, in this order.
 | O-7 | `VERIFIED` of an `EFFECT` action, `ATTRIBUTED`, `APPLIED_GOAL_NOT_MET` or `APPLIED_UNVERIFIED` ⇒ an own effect, as defined in `SIMULATED_TARGET.md` §10. |
 | O-8 | `ALREADY_SATISFIED` ⇒ no write sent. `NOT_APPLIED` ⇒ no effect. |
 | O-9 | `APPLIED_GOAL_NOT_MET` of a `STATE` action ⇒ the real device does not have the requested configuration. (The lab has no other writers.) |
-| O-10 | Within the declarations, nothing is disputed: no `DISPUTED` resolution and no attempt with basis `CONFLICTING_EVIDENCE`. |
+| O-10 | Within the declarations, nothing is disputed: no `DISPUTED` resolution and no attempt with basis `CONFLICTING_EVIDENCE`. Not checked for a run with a `TargetDefect`, with a used false success, or with a clock offset larger than the declared skew (all three break a declaration, §1). No current run uses the offset exemption: seeded and generated plans stay within the skew, and C-02 and C-03 end without a dispute. It is exercised by an oracle unit test only. |
 
 ## 10. Seeded plans and tests
 
@@ -304,12 +310,30 @@ Tests:
   ⇒ the effect is already in the truth; `CONFIRMED_NOT_APPLIED` ⇒ no effect so far; a sealed resolution
   never changes; nothing is sent after sealing or after a cancellation request. At the end the whole
   oracle.
-- **The harness reaches its states.** Over the fixed sample of the `ci` profile, a test requires at least
+- **The harness reaches its states.** Over a fixed sample, a test requires at least
   these shares of runs: a write sent 80 %, two sends 10 %, a queued command 10 %, each fault other than
   `NONE` on a real send 5 %, `VERIFIED` 20 %, held-back evidence ingested 10 %, cancellation requested 5 %.
+  The sample is fixed but shaped, and the shares depend on its shape, so it is stated here:
+  - two groups of runs of at most 32 steps (at least 8): 160 valid examples with Hypothesis seed 0, and
+    110 with seed 1 whose phases include a `target` phase that steers toward a second send (about 300
+    runs in all, because invalid examples are counted too);
+  - the cases are weighted: every `change` and `reboot` case of the queue preset 12 extra times, of the
+    full profile 6 extra times, every other case once;
+  - the fault of the first write, when there is one, is drawn from seven equally likely values: the five
+    declared faults (`NONE` included) plus `DUPLICATE_REQUEST` and `DELAY_REQUEST` once more (revision 2;
+    with `NONE` in place of the extra `DUPLICATE_REQUEST`, its share fell to 2.4 % once the driver queried
+    in every round);
+  - the denominator counts every run, also invalid ones, which only lowers the shares.
+  Without the steering, "two sends" falls to about 12 %; without the weights, "a queued command" falls to
+  about 4 %, below its minimum. A change of rules or weights must keep the shares, not lower the
+  minimums.
 - **The harness can fail.** With `DEDUP_IGNORED`, and separately with `EXPIRY_IGNORED`, the same rules find a
-  violation by search, without a scripted sequence. The sample is fixed, so the result is the same every
-  time.
+  violation by search, without a scripted sequence, in every one of 6 fixed seeds per defect, with 600
+  examples per seed (revision 2; `EXPIRY_IGNORED` needs a late `DELAY_REQUEST` and is found later in the
+  search, at worst near example 100, so the sample size, not the threshold, gives the margin). A seed
+  that stops finding a defect is a signal to investigate, not to lower the threshold. The same harness
+  without a defect finds no violation. The sample is fixed, so
+  the result is the same every time.
 - **Target.** Each rule of §2–§5, including: the boundaries of offline periods, deadlines (with both
   signs of clock offset) and fences; a stale worker's late write is refused by a fence and applied
   without one; `never_executed` is never given for a key that was applied or is pending.

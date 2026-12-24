@@ -1,6 +1,6 @@
 """Pure action transitions and observation-only lifecycle events."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import assert_never
 
@@ -372,9 +372,12 @@ class TransitionContext:
     evidence: tuple[EvidenceRecord, ...]
     evidence_watermark: int
     runtime_time: int
+    definition_hash: str = field(init=False, repr=False, compare=False)
+    profile_hash: str = field(init=False, repr=False, compare=False)
+    payload_hash: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate input types and the watermark range."""
+        """Validate inputs and compute the admitted input hashes for G-D."""
         _require_type(self.definition, ActionDefinition, "definition")
         _require_type(self.profile, TargetProfile, "profile")
         _validate_value(self.payload)
@@ -383,6 +386,9 @@ class TransitionContext:
         _require_type(self.runtime_time, int, "runtime_time")
         if self.evidence_watermark < 0:
             raise StateMachineError("§4", "evidence watermark must be non-negative")
+        object.__setattr__(self, "definition_hash", definition_hash(self.definition))
+        object.__setattr__(self, "profile_hash", profile_hash(self.profile))
+        object.__setattr__(self, "payload_hash", payload_hash(self.payload))
 
 
 @dataclass(frozen=True, slots=True)
@@ -741,7 +747,7 @@ def _axes_if_valid(state: ActionState, context: TransitionContext) -> ActionAxes
     cancellation = _cancellation(state.cancellation_requested, history)
 
     # Preflight the cross-field rules before calling the validating constructor.
-    # V-14, V-15 and V-17 follow directly from the folds and AttemptAssessment.
+    # V-14, V-15, V-17 and V-22 follow directly from the folds and AttemptAssessment.
     if (
         (
             verification is GoalVerification.ALREADY_SATISFIED
@@ -794,6 +800,11 @@ def _axes_if_valid(state: ActionState, context: TransitionContext) -> ActionAxes
         ),
         has_conflicting_attempt=any(
             attempt.assessment.basis is AssessmentBasis.CONFLICTING_EVIDENCE
+            for attempt in state.attempts
+        ),
+        latest_operation_settled=any(
+            attempt.record.operation_key == latest_key
+            and attempt.assessment.outcome is AttemptOutcome.CONFIRMED_NOT_APPLIED
             for attempt in state.attempts
         ),
         budget_remaining=budget_remaining,
@@ -868,9 +879,9 @@ def admit(
     state = ActionState(
         tenant_id=tenant_id,
         action_id=action_id,
-        definition_hash=definition_hash(definition),
-        profile_hash=profile_hash(profile),
-        payload_hash=payload_hash(payload),
+        definition_hash=context.definition_hash,
+        profile_hash=context.profile_hash,
+        payload_hash=context.payload_hash,
         sequence=1,
         evidence_watermark=0,
         lifecycle=Lifecycle.PENDING,
@@ -1462,9 +1473,9 @@ def derive_event(
 def apply(state: ActionState, command: Command, context: TransitionContext) -> TransitionResult:
     """Apply one command after G-D, G-V, availability and the command's guards."""
     if (
-        definition_hash(context.definition) != state.definition_hash
-        or profile_hash(context.profile) != state.profile_hash
-        or payload_hash(context.payload) != state.payload_hash
+        context.definition_hash != state.definition_hash
+        or context.profile_hash != state.profile_hash
+        or context.payload_hash != state.payload_hash
     ):
         return TransitionResult(state, None, RefusalCode.DEFINITION_MISMATCH)
     if context.evidence_watermark < state.evidence_watermark:

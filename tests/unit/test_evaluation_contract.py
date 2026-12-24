@@ -21,8 +21,6 @@ from actraforge.domain import (
     ConstantSource,
     Correlation,
     EffectGoal,
-    EvaluationError,
-    EvaluationInput,
     EvidenceRecord,
     EvidenceRuleError,
     EvidenceSource,
@@ -32,8 +30,6 @@ from actraforge.domain import (
     PayloadSource,
     ProfileRef,
     ReadSemantics,
-    RecordedConclusions,
-    RecordedNotApplied,
     ResourceKey,
     ResourceKind,
     ResourceTemplate,
@@ -46,10 +42,6 @@ from actraforge.domain import (
     WriteHistoryOutcome,
     canonical_object,
     derive_attribution,
-    evaluate,
-    is_before,
-    is_fresh,
-    latest_reads,
     validate_definition,
     validate_profile,
 )
@@ -67,6 +59,16 @@ from actraforge.domain import EvidenceKind as Kind
 from actraforge.domain import GoalVerification as Verification
 from actraforge.domain import TargetCapability as Capability
 from actraforge.domain import TrustLevel as Trust
+from actraforge.domain.evaluation import (
+    EvaluationError,
+    EvaluationInput,
+    RecordedConclusions,
+    RecordedNotApplied,
+    evaluate,
+    is_before,
+    is_fresh,
+    latest_reads,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_PATH = ROOT / "docs" / "contracts" / "EVIDENCE_MODEL.md"
@@ -1075,6 +1077,81 @@ def test_unsent_intents_count_for_first_dispatch_and_reference_point() -> None:
     )
     assert result.verification_row == "G-7"
     assert result.contradictions == ()
+
+
+EARLY_CONFIRMATION = replace(APPLIED, observed=ObservationWindow(145, 150), received_at=150)
+LATE_CONFIRMATION = record(
+    "status-applied", Kind.OPERATION_STATUS, Assertion.APPLIED, earliest=185, latest=190
+)
+
+
+def test_reference_uses_first_confirmation_and_allows_g5_after_settle() -> None:
+    result = evaluate(snapshot(EARLY_CONFIRMATION, LATE_CONFIRMATION, read("post", 170, 175)))
+    assert result.reference_point == 160
+    assert result.verification_row == "G-5"
+
+
+def test_reference_uses_late_confirmation_when_it_is_the_only_one() -> None:
+    result = evaluate(snapshot(LATE_CONFIRMATION, read("post", 170, 175)))
+    assert result.reference_point == 200
+    assert result.verification_row == "G-7"
+
+
+def test_reference_uses_first_confirmation_by_observation_even_if_ingested_later() -> None:
+    in_order = evaluate(snapshot(EARLY_CONFIRMATION, LATE_CONFIRMATION))
+    late_ingestion = replace(EARLY_CONFIRMATION, received_at=195)
+    out_of_order = evaluate(snapshot(LATE_CONFIRMATION, late_ingestion))
+    assert in_order.reference_point == out_of_order.reference_point == 160
+
+
+def test_reference_uses_latest_of_the_operations_first_confirmations() -> None:
+    second = replace(RESEND, operation_key="second", expires_at=180)
+    second_early = record(
+        "second-response",
+        Kind.TARGET_RESPONSE,
+        Assertion.APPLIED,
+        value=second.attempt_id,
+        earliest=175,
+        latest=180,
+    )
+    second_late = record(
+        "second-status",
+        Kind.OPERATION_STATUS,
+        Assertion.APPLIED,
+        value=second.operation_key,
+        earliest=185,
+        latest=195,
+    )
+    result = evaluate(
+        snapshot(
+            EARLY_CONFIRMATION,
+            second_early,
+            LATE_CONFIRMATION,
+            second_late,
+            attempts=(ATTEMPT, second),
+        )
+    )
+    assert result.reference_point == 190
+
+
+def test_reference_includes_aborted_intent_after_first_confirmation() -> None:
+    aborted = replace(RESEND, operation_key="aborted", intent_at=175, expires_at=225)
+    result = evaluate(
+        snapshot(
+            EARLY_CONFIRMATION,
+            LATE_CONFIRMATION,
+            attempts=(ATTEMPT, aborted),
+            aborted=frozenset({aborted.attempt_id}),
+        )
+    )
+    assert result.attempts[1].row == "AA-1"
+    assert result.reference_point == 185
+
+
+def test_reference_uses_first_confirmation_of_a_conflicting_aa2_operation() -> None:
+    result = evaluate(snapshot(EARLY_CONFIRMATION, REJECTED, LATE_CONFIRMATION))
+    assert result.attempts[0].row == "AA-2"
+    assert result.reference_point == 160
 
 
 def test_reference_uses_aborted_intents_and_conflicting_applied_observations() -> None:

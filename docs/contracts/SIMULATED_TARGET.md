@@ -1,6 +1,6 @@
 # Simulated target
 
-Status: draft, revision 2 (2026-12-19, week 5; revision 1 2026-12-19, week 4, independently reviewed). Defines the in-memory
+Status: draft, revision 6 (2026-12-23: SL-2 lets `lab.server` modules import each other, SL-5 codec exception dropped; revision 5 the same day, week 6: `Clock` protocol, packages `lab.server` and `lab.runtime` for the slice of ADR 0007); revision 4 (2026-12-22, week 6: the driver loop is `RUN_LOOP.md`); revision 3 (2026-12-22, week 6: driver step 4 raises on a `WRITE_NOT_PERMITTED` send start); revision 2 (2026-12-19, week 5; revision 1 2026-12-19, week 4, independently reviewed). Defines the in-memory
 fake device of Actraforge Lab,
 its wire interface, its ground truth, the adapter that turns its answers into evidence, two target
 profiles (with and without capabilities), four action definitions, and the expected results of the
@@ -32,7 +32,7 @@ whether it is packaged separately is still open.
 
 | Module | Content | May import |
 | --- | --- | --- |
-| `lab.simulator.clock` | `ManualClock` | standard library |
+| `lab.simulator.clock` | `Clock` protocol (`now`), `ManualClock` | standard library |
 | `lab.simulator.truth` | `GroundTruth`, `TruthEntry`, `TruthKind` | standard library |
 | `lab.simulator.wire` | `Transport` protocol, `Delivered`, `TimedOut`: all that a caller sees of the network | standard library |
 | `lab.simulator.target` | `FakeDeviceTarget`, `DeviceFeatures` | `lab.simulator.*` |
@@ -43,20 +43,27 @@ whether it is packaged separately is still open.
 | `lab.adapters.device` | `DeviceAdapter` (§6) | `actraforge.domain`, `lab.simulator.wire`, `lab.simulator.clock` |
 | `lab.scenarios.definitions` | Profiles and definitions (§7) | `actraforge.domain` |
 | `lab.scenarios.driver` | `ActionDriver` (§8) | `actraforge.domain`, `lab.adapters.device`, `lab.scenarios.definitions`, `lab.simulator.wire`, `lab.simulator.clock` |
+| `lab.server` | The simulator as a process (ADR 0007 §7): HTTP wire and control ports, wall clock | `lab.simulator.*`; standard library incl. `http.server`, `threading`, `time` |
+| `lab.runtime` | HTTP transport implementing `Transport`; the worker entry point (ADR 0007 §2) | `actraforge.domain`, `actraforge.application.ports`, `actraforge.infrastructure.temporal` (worker factory), `lab.adapters`, `lab.scenarios.definitions`, `Transport`/`Delivered`/`TimedOut`/`Clock` of `lab.simulator`; standard library; `httpx` |
 
 Tests enforce, from the source of every module:
 
 - **SL-1** `src/actraforge` never imports `lab`.
 - **SL-2** `lab.simulator` never imports `actraforge`, `lab.adapters` or `lab.scenarios`.
-- **SL-3** `lab.adapters` and `lab.scenarios` import from `lab.simulator` only `Transport`, `Delivered`
-  and `TimedOut` of `wire` and `ManualClock` of `clock`, as far as the table allows, and only in the
+  `lab.server` never imports `actraforge`, `lab.adapters`, `lab.scenarios` or `lab.runtime`. Nothing in
+  `lab` except `lab.runtime` imports `lab.runtime`, and nothing in `lab` or `src` outside `lab.server`
+  imports `lab.server` (revision 5; tests may, to start it; modules of `lab.server` may import each
+  other, revision 6).
+- **SL-3** `lab.adapters`, `lab.scenarios` and `lab.runtime` import from `lab.simulator` only `Transport`, `Delivered`
+  and `TimedOut` of `wire` and `Clock` and `ManualClock` of `clock`, as far as the table allows, and only in the
   form `from … import …`.
-- **SL-4** From the standard library, `lab` imports only `__future__`, `collections`,
+- **SL-4** Outside `lab.server` and `lab.runtime` (revision 5; their imports are the table's), from the standard library, `lab` imports only `__future__`, `collections`,
   `collections.abc`, `dataclasses`, `enum`, `hashlib`, `heapq`, `itertools`, `json`, `types` and
   `typing`. It imports no third-party package. Clock, randomness, threads, files and network are
   therefore out of reach.
 - **SL-5** Neither `src/actraforge` nor `lab` uses `importlib`, `sys.modules`, `__import__`,
-  `getattr`, `setattr`, `delattr`, `vars`, `eval` or `exec`. `lab.adapters` and `lab.scenarios` also
+  `getattr`, `setattr`, `delattr`, `vars`, `eval` or `exec`, with no exception (revision 6 drops the
+  codec exception of revision 5: the codec reads fields without `getattr`). `lab.adapters` and `lab.scenarios` also
   read no private attribute of anything but `self`.
 
 The package initializers of `lab` contain only a docstring. These are checks of the source text. They
@@ -138,7 +145,8 @@ return either:
 - `TimedOut(started_at, ended_at)`: no answer arrived. It does not say why.
 
 `SimulatedTransport` moves the clock: `request_ms` (default 20) before the target handles the request
-and `response_ms` (default 20) after. It never sends anything twice. `timeout_ms` must be at least
+and `response_ms` (default 20) after. It never sends anything twice, except under the fault
+`DUPLICATE_REQUEST` (`SIMULATED_FAULTS.md` §3). `timeout_ms` must be at least
 `request_ms + response_ms`; other values are refused.
 
 Faults apply to writes only. `SIMULATED_FAULTS.md` §3 and §5 add further faults. A fault plan lists one `WriteFault` per write in order; writes
@@ -187,6 +195,9 @@ still be under way.
 
 `DeviceAdapter` is configured with a tenant, that tenant's credential, a target profile, a transport
 and a clock. It is the only place that knows the wire format on the caller's side.
+The evidence ids it assigns come from an id source it is given; the lab default is a counter
+(`evidence-1`, `evidence-2`, …), the runtime passes `uuid4` strings so that a restarted worker never
+repeats an id (revision 5, ADR 0007 §4).
 
 - `render(definition, resource_key, payload, operation_key)` gives the canonical rendering used for
   `target_request_hash` and for the request body. The device comes from the resource key, never from
@@ -262,15 +273,22 @@ authorization or concurrency. Every decision is taken by `actraforge.domain`; th
 commands through `apply` and carries out what was permitted. It never writes a decision rule of its
 own.
 
+From revision 4 the steps below are not coded in the driver: the driver runs the loop of
+`RUN_LOOP.md` (`next_step`, `record_step`, `dispatch_plan` from the domain) with the lab policy and
+only carries out each step. The list stays as the description of the resulting behaviour, which
+`RUN_LOOP.md` P-6 requires to be unchanged.
+
 1. `admit`, `RequestStart`, `Claim`.
 2. `STATE` action: read the goal resource and record the evaluation.
 3. If `Seal` is applied, stop.
 4. If `write_permitted` holds: choose the operation key from `decide_after_attempt` (a new key for
    `DISPATCH` and `NEW_ATTEMPT`, the same key for `RETRY_SAME_OPERATION_KEY`), then
    `RecordDispatchIntent`, `RecordSendStarted`, and only then one `write`. If the send start is
-   refused with `CANCELLATION_REQUESTED`, `REJECTION_RECORDED`, `WRITE_NOT_PERMITTED` or
-   `SEND_CUTOFF_PASSED`, record the abort instead and do not send; the next dispatch then waits for a
-   poll (step 6). After `EVALUATION_NOT_CURRENT`, record the evaluation and try the command once more.
+   refused with `CANCELLATION_REQUESTED`, `REJECTION_RECORDED` or `SEND_CUTOFF_PASSED`, record the
+   abort instead and do not send; the next dispatch then waits for a poll (step 6), a defensive pause
+   after a timing abort. `WRITE_NOT_PERMITTED` at the send start raises: the driver ingests nothing
+   between the intent and the send start, so it would mean that `STATE_MACHINE.md` ST-17 is broken,
+   and the lab must show that rather than absorb it (revision 3). After `EVALUATION_NOT_CURRENT`, record the evaluation and try the command once more.
    Any other refusal is a defect and raises. After a write, ingest the evidence and record the
    evaluation.
 5. Reconcile: query the status and the events if the profile supports them, wait `settle_ms`, read the

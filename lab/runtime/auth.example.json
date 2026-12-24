@@ -1,0 +1,13 @@
+{
+  "tokens": {
+    "dev-only-agent-token": {
+      "kind": "AGENT",
+      "id": "dev-only-agent",
+      "tenant": "tenant-1",
+      "subject": "Local development only"
+    }
+  },
+  "grants": [
+    {"tenant_id": "tenant-1", "principal_id": "dev-only-agent", "device_id": "dev-1"}
+  ]
+}

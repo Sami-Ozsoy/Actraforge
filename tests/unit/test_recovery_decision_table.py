@@ -10,10 +10,12 @@ from actraforge.domain import (
     DecisionKind,
     IdempotencyWindow,
     ReasonCode,
-    RecoveryContext,
-    RecoveryDecision,
     RetrySafety,
     WriteHistoryOutcome,
+)
+from actraforge.domain.recovery import (
+    RecoveryContext,
+    RecoveryDecision,
     decide_after_attempt,
     summarize_write_history,
 )

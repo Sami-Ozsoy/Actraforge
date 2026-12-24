@@ -259,12 +259,10 @@ def _assert_row(
             assert_truth(world, definition, result, requested)
 
 
-def test_confirmed_state_polls_do_not_move_the_reference_point() -> None:
+def test_repeated_confirmations_do_not_move_the_reference_point() -> None:
     world, result, requested = run_scenario(QUEUE_UPDATE, Scenario.CHANGE, (), False)
     assert result.resolution is ActionResolution.VERIFIED
-    assert sum(record.kind is EvidenceKind.OPERATION_STATUS for record in result.evidence) == 1
-    assert sum(record.kind is EvidenceKind.EFFECT_EVENT for record in result.evidence) == 1
-    assert sum(record.kind is EvidenceKind.STATE_READ for record in result.evidence) >= 3
+    assert sum(record.kind is EvidenceKind.OPERATION_STATUS for record in result.evidence) >= 2
     assert_truth(world, QUEUE_UPDATE, result, requested)
 
 

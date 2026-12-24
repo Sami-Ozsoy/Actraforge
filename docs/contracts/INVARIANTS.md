@@ -1,10 +1,10 @@
 # Invariants
 
-Status: draft, revision 6 (2026-12-19, week 5; revision 5 2026-12-19, week 4; revision 4 2026-12-08, revision 3 2026-12-08, revision 2 2026-12-07,
+Status: draft, revision 7 (2026-12-22, week 6; revision 6 2026-12-19, week 5; revision 5 2026-12-19, week 4; revision 4 2026-12-08, revision 3 2026-12-08, revision 2 2026-12-07,
 revision 1 2026-11-25). Revision 4 maps the invariants to the week 3 evidence evaluation and state
 machine tests (`EVIDENCE_MODEL.md` §7, `STATE_MACHINE.md` §11). Revision 5 maps the Lab invariants to
 the week 4 simulated target (`SIMULATED_TARGET.md`). Revision 6 adds the week 5 fault runs
-(`SIMULATED_FAULTS.md`).
+(`SIMULATED_FAULTS.md`). Revision 7 adds ST-17 (no loop of refused sends, `OUTCOME_SEMANTICS.md` §5.2 condition 6).
 Revision 2 aligns INV-07 and INV-11 with ADR 0005 and ADR 0003. Revision 3 maps the invariants to
 the week 2 contract tests and gives the intent, delivery and attribution invariants the same
 fields as the core ones. Derived from `Actraforge_ROADMAP.md` §2
@@ -44,7 +44,7 @@ Source §3, §11 ("false VERIFIED"). Layer core. Enforced by the resolution deri
 (`actraforge.domain.outcome`, OUTCOME_SEMANTICS §5.3) and the evidence record rules
 (`actraforge.domain.evidence`); evidence evaluation planned (weeks 3, 13). Checked by
 `tests/unit/test_outcome_contract.py` (resolution `VERIFIED` only with verification `VERIFIED`, a
-dispatched write and no unresolved attempt, over all 21,168 valid action combinations) and
+dispatched write and no unresolved attempt, over all 41,328 valid action combinations) and
 `tests/unit/test_evidence_contract.py` (an advisory record is never `TRUSTED`); the evaluation by
 `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py` (stale, pre-reference, unqualified and write-response reads never verify; G-3/G-5/G-6 witnessed
 by the latest fresh reads; advisory and foreign evidence change nothing); adapters planned
@@ -68,7 +68,7 @@ Source §3. Layer core + runtime (DB). Enforced by pure transitions (`actraforge
 append-only attempts, sticky not-applied/applied/conflict/dispute flags, guards E-c and E-d,
 `STATE_MACHINE.md` §6) and append-only tables (week 7). Checked by
 `tests/unit/test_outcome_contract.py` (derivation of `DISPUTED`), `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py` (X-1 in any arrival order,
-sticky conclusions monotone) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-5, ST-6); tables planned (week 7). Status: partial (core
+sticky conclusions monotone) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (ST-5, ST-6); tables planned (week 7). Status: partial (core
 enforced).
 
 **INV-04 — A timeout is not proof of non-execution.**
@@ -81,7 +81,7 @@ Checked by `tests/unit/test_recovery_decision_table.py` (core) and
 combinations: `CONFIRMED_NOT_APPLIED` only on trusted evidence with delivery `REJECTED`,
 `CANCELLED` or `EXPIRED`; an `UNKNOWN` attempt is never `NOT_SENT`); the evaluation by `tests/unit/test_evaluation_contract.py`, `tests/property/test_evaluation_properties.py`
 (every `CONFIRMED_NOT_APPLIED` has an AA-4 … AA-6 witness or a recorded one; an unsent attempt is
-`UNKNOWN`, AA-0); the send protocol by `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (an attempt that ever reached `SENDING` is never
+`UNKNOWN`, AA-0); the send protocol by `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (an attempt that ever reached `SENDING` is never
 `NOT_DISPATCHED`, ST-5); crash injection planned (week 11).
 Lab signal: unsafe retries. Status: partial.
 
@@ -97,7 +97,7 @@ Source §3, §11 ("unsafe write retry"). Layer core + runtime. Enforced by
 `actraforge.domain.recovery`; runtime gating planned (week 9, 11).
 Checked by `tests/unit/test_recovery_*.py`, `tests/property/test_recovery_properties.py`, and for
 the dispatch guards of `STATE_MACHINE.md` §5.3 (G-E, G-W, G-K, G-I, send cutoff and resend window)
-by `tests/unit/test_state_machine_contract.py` and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-3, ST-12).
+by `tests/unit/test_state_machine_contract.py` and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (ST-3, ST-12, ST-17).
 Lab signal: duplicate effects, unsafe retries. Status: partial (core enforced).
 
 **INV-06 — No hidden write retries.**
@@ -120,7 +120,7 @@ operator review for every ambiguous start.)
 Source §2, §5 week 8. Layer runtime. Enforced by the lifecycle state machine, run claim and
 pre-dispatch transaction in PostgreSQL ([ADR 0005](../adr/0005-source-of-truth.md)). The core rules
 (forward-only lifecycle, claim token set once, no move from `REVIEW` back to `RUNNING`, intent and
-send start only with the claim) are checked by `tests/unit/test_state_machine_contract.py` and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py`
+send start only with the claim) are checked by `tests/unit/test_state_machine_contract.py` and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py`
 (ST-1, ST-3, ST-4); runtime planned (week 8). Lab signal: duplicate effects. Status: partial (core
 rules enforced).
 
@@ -197,7 +197,7 @@ boundary enforces it; a generated token alone is not protection. This does not p
 writers outside Actraforge.
 Source §2, §3. Layer core (conflict rules) + runtime (atomic reservation). The per-action
 reservation states (forward only, no intent or send start after release, risk-release only by an
-operator) are checked by `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-2) and `tests/unit/test_state_machine_contract.py`; cross-action
+operator) are checked by `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (ST-2) and `tests/unit/test_state_machine_contract.py`; cross-action
 conflicts planned (week 12); canonical resource keys (AC-30 … AC-35) are checked by
 `tests/unit/test_action_contract.py`. Lab signal: duplicate/conflicting effects. Status: planned.
 
@@ -205,7 +205,7 @@ conflicts planned (week 12); canonical resource keys (AC-30 … AC-35) are check
 Quarantine release or risk-release changes coordination state only; the action's outcome,
 resolution and evidence are unchanged.
 Source §3. Layer core. Checked by `tests/unit/test_state_machine_contract.py` (`RiskRelease` and
-sealing change only the reservation) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-10); runtime planned (week 12). Status: partial.
+sealing change only the reservation) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (ST-10); runtime planned (week 12). Status: partial.
 
 **INV-17 — Projections never authorize.**
 Authorization, reservation, release and dispatch decisions read authoritative state (PostgreSQL
@@ -226,7 +226,7 @@ Source §3, §5 week 11. Layer core + runtime. Checked by `tests/unit/test_outco
 (core: with an unresolved attempt, cancellation `AFTER_POSSIBLE_DISPATCH` only stops writes, leaves
 the resolution unchanged and never makes it terminal), `tests/unit/test_state_machine_contract.py`
 (cancellation before dispatch seals `CANCELLED`; between intent and send start it prevents the send;
-after a send start the action stays `IN_DOUBT`) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-9); runtime planned (week 11). Lab signal: false
+after a send start the action stays `IN_DOUBT`) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (ST-9); runtime planned (week 11). Lab signal: false
 failure / duplicate effect after cancel. Status: partial.
 
 **INV-19 — Every operator override is attributed and audited.**
@@ -300,7 +300,7 @@ simulated target with expiry, offline periods, late requests and clock offset by
 **INV-D4 — Late effects become new assessments.** An effect or evidence arriving after resolution
 creates a new (possibly disputed) assessment (INV-03); it is never dropped and never rewrites history.
 Layer core + runtime. Checked by `tests/unit/test_state_machine_contract.py` (late evaluations after
-sealing, `post_close_dispute` by `STATE_MACHINE.md` §9 rules 1–4) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-16), `tests/property/test_state_machine_properties.py` (ST-10: a sealed
+sealing, `post_close_dispute` by `STATE_MACHINE.md` §9 rules 1–4) and `tests/unit/test_state_machine_exploration.py` (bounded exhaustive, ST-1 … ST-17), `tests/property/test_state_machine_properties.py` (ST-10: a sealed
 resolution never changes); runtime planned (weeks 13, 17). Status: partial.
 
 ## 4. Attribution (INV-A1 … INV-A3) — week 16

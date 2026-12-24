@@ -11,7 +11,6 @@ from typing import cast
 import pytest
 
 from actraforge.domain import (
-    KIND_MATRIX,
     MISSING,
     UNREPRESENTABLE,
     AdvisoryReason,
@@ -28,6 +27,9 @@ from actraforge.domain import (
     ResourceKey,
     StateObject,
     TrustLevel,
+)
+from actraforge.domain.evidence import (
+    KIND_MATRIX,
 )
 
 PATH = Path(__file__).resolve().parents[2] / "docs/contracts/EVIDENCE_MODEL.md"

@@ -26,12 +26,14 @@ from actraforge.domain import (
     Principal,
     PrincipalKind,
     RecordDispatchIntent,
-    RecoveryContext,
     RefusalCode,
     RequestCancellation,
-    decide_after_attempt,
     operation_expires_at,
     target_request_hash,
+)
+from actraforge.domain.recovery import (
+    RecoveryContext,
+    decide_after_attempt,
 )
 from lab.scenarios.definitions import (
     DEFINITIONS,
@@ -113,8 +115,11 @@ class FaultHarness(RuleBasedStateMachine):
         )
         if data.draw(st.integers(0, 31), label="warm start") == 31:
             return
+        # Give the scheduled delivery faults extra chances to reach a real send.
         fault = data.draw(
-            st.sampled_from((*DECLARED_FAULTS, WriteFault.NONE, WriteFault.DELAY_REQUEST)),
+            st.sampled_from(
+                (*DECLARED_FAULTS, WriteFault.DUPLICATE_REQUEST, WriteFault.DELAY_REQUEST)
+            ),
             label="first write fault",
         )
         if fault is not WriteFault.NONE:
@@ -182,11 +187,10 @@ class FaultHarness(RuleBasedStateMachine):
                 skew = self.run.adapter.profile.max_clock_skew_ms
                 wait = max(0, expires + skew + self.run.definition.settle_ms - self.world.clock.now)
         self.world.clock.advance(wait)
-        sent = None
         if retry == "before":
-            sent = self.run.dispatch()
+            self.run.dispatch()
             self.check_prefix()
-        self.run.reconcile(after_poll=wait > 0 and sent is None)
+        self.run.reconcile()
         if retry == "after":
             self.check_prefix()
             self.run.dispatch()
@@ -408,21 +412,16 @@ def test_harness_reaches_queue_held_evidence_cancellation_and_two_sends() -> Non
     harness.teardown()
 
 
-@pytest.mark.parametrize(
-    ("defect", "definition"),
-    [(TargetDefect.DEDUP_IGNORED, FULL_UPDATE), (TargetDefect.EXPIRY_IGNORED, QUEUE_UPDATE)],
-)
-@pytest.mark.parametrize("sample_seed", [0, 1, 2, 3, 4, 5])
-def test_harness_finds_a_broken_declaration(
-    defect: TargetDefect, definition: ActionDefinition, sample_seed: int
-) -> None:
+def _search_declaration(
+    definition: ActionDefinition, sample_seed: int, defect: TargetDefect | None = None
+) -> bool:
     example = 0
     first_violation: int | None = None
 
     @seed(sample_seed)
-    class BrokenHarness(FaultHarness):
+    class DeclarationHarness(FaultHarness):
         cases = ((definition, Scenario.CHANGE),)
-        defects = frozenset({defect})
+        defects = frozenset() if defect is None else frozenset({defect})
 
         def __init__(self) -> None:
             super().__init__()
@@ -442,10 +441,9 @@ def test_harness_finds_a_broken_declaration(
             super().teardown()
             self.guide_search()
 
-    clause = "O-1" if defect is TargetDefect.DEDUP_IGNORED else "O-[158]"
-    with pytest.raises(AssertionError, match=rf"^{clause}: ") as violation:
+    try:
         run_state_machine_as_test(
-            BrokenHarness,
+            DeclarationHarness,
             settings=settings(
                 settings.get_profile("ci"),
                 max_examples=600,
@@ -456,4 +454,38 @@ def test_harness_finds_a_broken_declaration(
             ),
             _min_steps=8,
         )
-    print(f"{defect}, seed {sample_seed}: example {first_violation}, {violation.value}")
+    except AssertionError as violation:
+        clauses = {
+            TargetDefect.DEDUP_IGNORED: ("O-1: ",),
+            TargetDefect.EXPIRY_IGNORED: ("O-1: ", "O-5: ", "O-8: "),
+        }
+        if defect is None or not str(violation).startswith(clauses[defect]):
+            raise
+        print(f"{defect}, seed {sample_seed}: example {first_violation}, {violation}")
+        return True
+    print(f"{defect or definition.definition_id}, seed {sample_seed}: no violation")
+    return False
+
+
+@pytest.mark.parametrize(
+    ("defect", "definition"),
+    [(TargetDefect.DEDUP_IGNORED, FULL_UPDATE), (TargetDefect.EXPIRY_IGNORED, QUEUE_UPDATE)],
+    ids=["dedup-ignored", "expiry-ignored"],
+)
+def test_harness_finds_a_broken_declaration(
+    defect: TargetDefect, definition: ActionDefinition
+) -> None:
+    missed = [
+        sample_seed
+        for sample_seed in range(6)
+        if not _search_declaration(definition, sample_seed, defect)
+    ]
+    assert not missed, f"{defect}: no violation found in seeds {missed}"
+
+
+@pytest.mark.parametrize("definition", [FULL_UPDATE, QUEUE_UPDATE], ids=["full", "queue"])
+@pytest.mark.parametrize("sample_seed", [0, 1])
+def test_harness_finds_no_violation_without_a_defect(
+    definition: ActionDefinition, sample_seed: int
+) -> None:
+    assert not _search_declaration(definition, sample_seed)

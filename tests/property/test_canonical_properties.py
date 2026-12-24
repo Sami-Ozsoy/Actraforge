@@ -10,13 +10,15 @@ from hypothesis import strategies as st
 from actraforge.domain import (
     CanonicalObject,
     CanonicalValue,
-    HashKind,
     canonical_bytes,
-    canonical_hash,
     canonical_object,
     canonical_text,
     parse_json_text,
     to_canonical,
+)
+from actraforge.domain.canonical import (
+    HashKind,
+    canonical_hash,
 )
 
 STRINGS = st.text(st.characters(codec="utf-8"), max_size=20).filter(

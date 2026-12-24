@@ -11,6 +11,7 @@ supersedes it and both are marked accordingly.
 | [0004](0004-concurrency-and-resource-reservation.md) | Concurrency control and resource reservation | Accepted |
 | [0005](0005-source-of-truth.md) | Source of truth: PostgreSQL record, Temporal execution | Accepted |
 | [0006](0006-pure-domain-core.md) | Pure, standard-library-only domain core | Accepted |
+| [0007](0007-thin-vertical-slice.md) | Thin vertical slice: REST → PostgreSQL → Temporal → simulator | Accepted |
 
 ## Format
 

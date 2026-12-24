@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import assert_never
 
 from actraforge.domain import (
+    SEND_ABORT_REFUSALS,
+    AbortSendStep,
     ActionAxes,
     ActionDefinition,
     ActionKind,
@@ -17,42 +20,51 @@ from actraforge.domain import (
     CanonicalValue,
     Claim,
     Command,
-    DecisionKind,
+    DispatchPlan,
+    DispatchStep,
+    EvaluateStep,
     EventType,
     EvidenceRecord,
+    FinishedStep,
     LifecycleEvent,
     NoChangeCode,
+    ReconcileStep,
     RecordDispatchIntent,
     RecordEvaluation,
     RecordSendAborted,
     RecordSendStarted,
-    RecoveryContext,
     RefusalCode,
     RequestStart,
     ResourceKey,
+    RunPolicy,
+    RunProgress,
     Seal,
+    SealStep,
+    StartSendStep,
+    StopStep,
     TargetCapability,
     TransitionContext,
     TransitionResult,
-    WriteHistoryOutcome,
+    WaitStep,
     admit,
     apply,
     axes_of,
-    decide_after_attempt,
     derive_attribution,
     derive_resolution,
+    dispatch_plan,
+    next_step,
     operation_expires_at,
+    record_step,
     resource_keys,
     target_request_hash,
     write_permitted,
 )
 from lab.adapters.device import DeviceAdapter
+from lab.simulator.clock import ManualClock
 
-_SEND_ABORT_REFUSALS = (
-    RefusalCode.CANCELLATION_REQUESTED,
-    RefusalCode.REJECTION_RECORDED,
-    RefusalCode.WRITE_NOT_PERMITTED,
-    RefusalCode.SEND_CUTOFF_PASSED,
+_MAX_STEPS = 10_000
+_LAB_SEND_ABORT_REFUSALS = tuple(
+    code for code in SEND_ABORT_REFUSALS if code is not RefusalCode.WRITE_NOT_PERMITTED
 )
 
 
@@ -71,7 +83,7 @@ class DriverResult:
 class ActionDriver:
     """Drive one action at a time with an injected source of counter values."""
 
-    adapter: DeviceAdapter
+    adapter: DeviceAdapter[ManualClock]
     ids: Iterator[int]
     poll_interval_ms: int = 1000
     max_polls: int = 5
@@ -91,38 +103,41 @@ class ActionDriver:
         retry_before_reconcile: bool = False,
     ) -> DriverResult:
         """Run until the domain seals or the reconciliation poll limit is reached."""
-        if min(self.poll_interval_ms, self.max_polls) < 0:
-            raise ValueError("Polling limits must be nonnegative")
+        policy = RunPolicy(self.poll_interval_ms, self.max_polls, retry_before_reconcile)
         run = self.start(definition, payload)
-        run.read_goal()
-        run.record_evaluation()
-        polls = 0
-        send_blocked = False
-        while True:
-            if run.seal():
-                break
-            axes = run.axes()
-            after_poll = False
-            if not send_blocked and write_permitted(axes):
-                outcome = run.dispatch()
-                # A refused send start may leave the recovery fold permitting an intent.
-                # Reconcile and consume a poll before reconsidering another send.
-                send_blocked = outcome is None
-                if (
-                    retry_before_reconcile
-                    and outcome is AttemptOutcome.UNKNOWN
-                    and write_permitted(run.axes())
-                ):
-                    continue
-            elif polls < self.max_polls:
-                self.adapter.clock.advance(self.poll_interval_ms)
-                polls += 1
-                send_blocked = False
-                after_poll = True
-            else:
-                break
-            run.reconcile(after_poll=after_poll)
-        return run.result()
+        progress = RunProgress()
+        for _ in range(_MAX_STEPS):
+            context = _context(run)
+            step = next_step(run.state, context, progress, policy)
+            applied = True
+            attempt_id = None
+            match step:
+                case FinishedStep() | StopStep():
+                    record_step(progress, step, applied)
+                    return run.result()
+                case EvaluateStep():
+                    run.transition(RecordEvaluation(), context=context)
+                case ReconcileStep(wait_ms):
+                    _reconcile(run, wait_ms)
+                case SealStep():
+                    run.transition(Seal(run.token), context=context)
+                case DispatchStep(plan):
+                    attempt_id = _dispatch_intent(run, plan, context=context)
+                    applied = attempt_id is not None
+                case StartSendStep(send_id):
+                    applied = _start_send(run, send_id, context=context)
+                case AbortSendStep(send_id):
+                    if progress.pending_send == send_id:
+                        start = apply(run.state, RecordSendStarted(run.token, send_id), context)
+                        if start.code is RefusalCode.WRITE_NOT_PERMITTED:
+                            raise RuntimeError(f"RecordSendStarted probe returned {start.code}")
+                    run.transition(RecordSendAborted(run.token, send_id), context=context)
+                case WaitStep(wait_ms):
+                    self.adapter.clock.advance(wait_ms)
+                case _:
+                    assert_never(step)
+            progress = record_step(progress, step, applied, attempt_id)
+        raise RuntimeError(f"Action run reached the {_MAX_STEPS:,}-step cap")
 
 
 class ActionRun:
@@ -130,7 +145,7 @@ class ActionRun:
 
     def __init__(
         self,
-        adapter: DeviceAdapter,
+        adapter: DeviceAdapter[ManualClock],
         ids: Iterator[int],
         definition: ActionDefinition,
         payload: CanonicalValue,
@@ -151,36 +166,24 @@ class ActionRun:
         self.state = admission.state
         self.events = [admission.event]
         self.evidence: list[EvidenceRecord] = []
+        self.context_memo: tuple[frozenset[str | ResourceKey], str, TransitionContext] | None = None
         (self.resource,) = resource_keys(adapter.tenant_id, definition, adapter.profile, payload)
 
-    def _context(self) -> TransitionContext:
-        matched: set[str | ResourceKey] = {self.resource}
-        for attempt in self.state.attempts:
-            matched.update((attempt.record.attempt_id, attempt.record.operation_key))
-        snapshot = tuple(
-            record
-            for record in self.evidence
-            if record.tenant_id == self.state.tenant_id and record.correlation.value in matched
-        )
-        return TransitionContext(
-            self.definition,
-            self.adapter.profile,
-            self.payload,
-            snapshot,
-            len(self.evidence),
-            self.adapter.clock.now,
-        )
-
     def transition(
-        self, command: Command, *, allowed: tuple[RefusalCode | NoChangeCode, ...] = ()
+        self,
+        command: Command,
+        *,
+        allowed: tuple[RefusalCode | NoChangeCode, ...] = (),
+        context: TransitionContext | None = None,
     ) -> TransitionResult:
         """Apply a domain command and record any lifecycle event."""
-        result = apply(self.state, command, self._context())
+        result = apply(self.state, command, context if context is not None else _context(self))
+        # SIMULATED_TARGET §8 allows one evaluation refresh after a fresh G-E refusal.
         if result.code is RefusalCode.EVALUATION_NOT_CURRENT and isinstance(
             command, (RecordDispatchIntent, RecordSendStarted, Seal)
         ):
             self.record_evaluation()
-            result = apply(self.state, command, self._context())
+            result = apply(self.state, command, _context(self))
         if result.event is not None:
             self.state = result.state
             self.events.append(result.event)
@@ -194,7 +197,7 @@ class ActionRun:
 
     def axes(self) -> ActionAxes:
         """Derive the current action axes through the domain."""
-        return axes_of(self.state, self._context())
+        return axes_of(self.state, _context(self))
 
     def seal(self) -> bool:
         """Ask the domain to seal and report whether it did."""
@@ -226,59 +229,14 @@ class ActionRun:
         axes = self.axes()
         if not write_permitted(axes):
             return None
-        decision = decide_after_attempt(
-            RecoveryContext(axes.history, axes.retry_safety, axes.idempotency_window)
+        attempt_id = _dispatch_intent(
+            self, dispatch_plan(self.state, axes), allowed=(RefusalCode.LIFECYCLE_NOT_ALLOWED,)
         )
-        intent_at = self.adapter.clock.now
-        match decision.kind:
-            case DecisionKind.DISPATCH | DecisionKind.NEW_ATTEMPT:
-                key = f"operation-{next(self.ids)}"
-                duration = self.definition.command_expiry_ms
-                expires_at = (
-                    operation_expires_at(intent_at, duration) if duration is not None else None
-                )
-            case DecisionKind.RETRY_SAME_OPERATION_KEY:
-                previous = self.state.attempts[-1].record
-                key, expires_at = previous.operation_key, previous.expires_at
-            case _:
-                raise RuntimeError(f"Write permission disagrees with {decision.kind}")
-        rendering = self.adapter.render(
-            self.definition, self.resource, self.payload, key, expires_at
-        )
-        profile = self.adapter.profile
-        attempt = AttemptRecord(
-            attempt_id=f"attempt-{next(self.ids)}",
-            action_id=self.state.action_id,
-            attempt_number=len(self.state.attempts) + 1,
-            operation_key=key,
-            intent_at=intent_at,
-            expires_at=expires_at,
-            target_request_hash=target_request_hash(
-                profile.adapter_id, profile.adapter_version, key, rendering
-            ),
-        )
-        intent = self.transition(
-            RecordDispatchIntent(self.token, attempt),
-            allowed=(RefusalCode.LIFECYCLE_NOT_ALLOWED,),
-        )
-        if intent.event is None:
+        if attempt_id is None:
             return None
-        start = self.transition(
-            RecordSendStarted(self.token, attempt.attempt_id), allowed=_SEND_ABORT_REFUSALS
-        )
-        if start.event is None:
-            self.transition(RecordSendAborted(self.token, attempt.attempt_id))
+        if not _start_send(self, attempt_id):
+            self.transition(RecordSendAborted(self.token, attempt_id))
             return None
-        if (
-            start.event.event_type is not EventType.SEND_STARTED
-            or start.event.detail is None
-            or start.event.detail.attempt_number != attempt.attempt_number
-        ):
-            raise RuntimeError(f"Missing SEND_STARTED for {attempt.attempt_id}")
-        self.evidence.append(
-            self.adapter.write(self.definition, self.resource, self.payload, attempt)
-        )
-        self.record_evaluation()
         return self.state.attempts[-1].assessment.outcome
 
     def query_operations(self) -> tuple[EvidenceRecord, ...]:
@@ -294,17 +252,9 @@ class ActionRun:
                 records.extend(self.adapter.effect_events(self.resource, key, action_id))
         return tuple(records)
 
-    def reconcile(self, *, after_poll: bool = False) -> None:
-        """Reconcile after a send or poll using the corresponding query round."""
-        if not (
-            after_poll
-            and self.definition.action_kind is ActionKind.STATE
-            and self.axes().history is WriteHistoryOutcome.CONFIRMED_APPLIED
-        ):
-            self.ingest(self.query_operations())
-        self.adapter.clock.advance(self.definition.settle_ms)
-        self.read_goal()
-        self.record_evaluation()
+    def reconcile(self) -> None:
+        """Query operations and reconcile after a send or poll."""
+        _reconcile(self, self.definition.settle_ms)
 
     def result(self) -> DriverResult:
         """Return the current result and caller-side history."""
@@ -316,3 +266,103 @@ class ActionRun:
             tuple(self.events),
             tuple(self.evidence),
         )
+
+
+def _context(run: ActionRun) -> TransitionContext:
+    matched: set[str | ResourceKey] = {run.resource}
+    for attempt in run.state.attempts:
+        matched.update((attempt.record.attempt_id, attempt.record.operation_key))
+    tenant_id = run.state.tenant_id
+    watermark = len(run.evidence)
+    cached = run.context_memo
+    if cached is not None:
+        previous_matches, previous_tenant, context = cached
+        # The evidence list is append-only. New correlations can match older records.
+        if (
+            context.evidence_watermark == watermark
+            and context.runtime_time == run.adapter.clock.now
+            and previous_tenant == tenant_id
+            and previous_matches == matched
+            and context.definition is run.definition
+            and context.profile is run.adapter.profile
+            and context.payload is run.payload
+        ):
+            return context
+    snapshot = tuple(
+        record
+        for record in run.evidence
+        if record.tenant_id == tenant_id and record.correlation.value in matched
+    )
+    context = TransitionContext(
+        run.definition,
+        run.adapter.profile,
+        run.payload,
+        snapshot,
+        watermark,
+        run.adapter.clock.now,
+    )
+    run.context_memo = (frozenset(matched), tenant_id, context)
+    return context
+
+
+def _dispatch_intent(
+    run: ActionRun,
+    plan: DispatchPlan,
+    *,
+    allowed: tuple[RefusalCode, ...] = (),
+    context: TransitionContext | None = None,
+) -> str | None:
+    intent_at = context.runtime_time if context is not None else run.adapter.clock.now
+    key, expires_at = plan.operation_key, plan.expires_at
+    if key is None:
+        key = f"operation-{next(run.ids)}"
+        duration = run.definition.command_expiry_ms
+        expires_at = operation_expires_at(intent_at, duration) if duration is not None else None
+    rendering = run.adapter.render(run.definition, run.resource, run.payload, key, expires_at)
+    profile = run.adapter.profile
+    attempt = AttemptRecord(
+        attempt_id=f"attempt-{next(run.ids)}",
+        action_id=run.state.action_id,
+        attempt_number=len(run.state.attempts) + 1,
+        operation_key=key,
+        intent_at=intent_at,
+        expires_at=expires_at,
+        target_request_hash=target_request_hash(
+            profile.adapter_id, profile.adapter_version, key, rendering
+        ),
+    )
+    intent = run.transition(
+        RecordDispatchIntent(run.token, attempt), allowed=allowed, context=context
+    )
+    return attempt.attempt_id if intent.event is not None else None
+
+
+def _start_send(
+    run: ActionRun, attempt_id: str, *, context: TransitionContext | None = None
+) -> bool:
+    command = RecordSendStarted(run.token, attempt_id)
+    allowed = _LAB_SEND_ABORT_REFUSALS if context is None else (RefusalCode.SEND_CUTOFF_PASSED,)
+    start = run.transition(command, allowed=allowed, context=context)
+    if start.event is None:
+        # Replan if the clock advanced during the command and the send cutoff passed.
+        if context is not None and run.adapter.clock.now <= context.runtime_time:
+            raise RuntimeError(f"{type(command)} returned {start.code}")
+        return False
+    attempt = run.state.attempts[-1].record
+    if (
+        start.event.event_type is not EventType.SEND_STARTED
+        or start.event.detail is None
+        or start.event.detail.attempt_number != attempt.attempt_number
+        or attempt.attempt_id != attempt_id
+    ):
+        raise RuntimeError(f"Missing SEND_STARTED for {attempt_id}")
+    run.evidence.append(run.adapter.write(run.definition, run.resource, run.payload, attempt))
+    run.record_evaluation()
+    return True
+
+
+def _reconcile(run: ActionRun, wait_ms: int) -> None:
+    run.ingest(run.query_operations())
+    run.adapter.clock.advance(wait_ms)
+    run.read_goal()
+    run.record_evaluation()

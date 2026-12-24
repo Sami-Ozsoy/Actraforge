@@ -1,10 +1,14 @@
 # Evidence model
 
-Status: draft, revision 4 (2026-12-08, week 3). Core rules only: what makes evidence trusted, how
+Status: draft, revision 5 (2026-12-22, week 6; revision 4 2026-12-08, week 3). Core rules only: what makes evidence trusted, how
 its time is represented, when it is fresh, how it is correlated with an operation or action, which
 axes it may change, and what a contradiction is. Week 3 implements the evaluation as pure
 functions; week 13 adds adapters, evidence kinds per target and late-evidence handling. Later
 revisions extend these rules; they do not relax them.
+
+Revision 5 (2026-12-22, week 6) closes the open point "the reference point can run away" (§11): an
+operation's application now enters the reference point once, through its earliest confirmation
+(§6.2), so repeated confirmations no longer move it.
 
 Revision 2 (2026-12-07) applies an independent review of revision 1. Fixed: replayed or late
 not-applied evidence could clear a later unknown attempt through a shared operation key; the expiry
@@ -326,10 +330,16 @@ simply old.
   `max_dispatch_latency_ms` and, for reads, by `settle_ms`.
 - The **reference point** of an action with at least one dispatched attempt (an attempt not
   `NOT_DISPATCHED`) is
-  `max(intent_at of every attempt, observed.latest of every applied-evidence record (C-3) that
-  applies to an attempt that is neither aborted nor unsent) + settle_ms`. This includes applied
-  evidence of an attempt assessed AA-2; that only moves the point later.
-  Aborted attempts are included; that only moves the point later. With no dispatched attempt the
+  `max(intent_at of every attempt, confirmation time of every operation that has one) + settle_ms`.
+  The **confirmation time** of an operation is the smallest `observed.latest` among the
+  applied-evidence records (C-3) that apply to an attempt of that operation which is neither aborted
+  nor unsent; an operation without such a record has none. The application happened no later than
+  that moment, so a later record that confirms the same operation again adds nothing about when it
+  applied and does not move the point (revision 5; before, every such record moved it, see §11).
+  This includes applied evidence of an attempt assessed AA-2. Aborted attempts are included through
+  their `intent_at`; that only moves the point later. Because the confirmation time is a minimum, a
+  newly ingested record with an earlier `observed.latest` moves the point earlier; the point is a
+  function of the snapshot and is not stored. With no dispatched attempt the
   reference point is undefined and no read is "after the reference point".
   "Observed after the reference point" means `observed.earliest ≥` the reference point. A read
   taken earlier may show the state before a write applied or propagated (T-42), or before an
@@ -567,13 +577,13 @@ After sealing, contradicting evidence only sets `post_close_dispute` (OUTCOME_SE
   conservative direction. Whether the first case becomes a contradiction that blocks writing and
   sealing is decided in week 13 together with `STATE_MACHINE.md` §13; the dispatch-guard protocol
   (`STATE_MACHINE.md` §3.3) is tested by the week 11 crash tests.
-- **The reference point can run away.** Every applied-evidence record moves the reference point (§6.2),
-  also one that only repeats what is already confirmed. A caller that asks for the operation status in
-  each round and then reads from a `SNAPSHOT` source whose lag exceeds its wait never gets a read that
-  counts, so the action is never verified. This is safe but not live. Found in the design of the week 5
-  lab, whose driver stops asking once a `STATE` action is confirmed applied (`SIMULATED_FAULTS.md` §7).
-  Whether the runtime does the same or the reference point uses only the earliest confirmation is
-  decided in week 13.
+- ~~The reference point can run away~~ (closed in revision 5). Every applied-evidence record moved
+  the reference point, also one that only repeated what was already confirmed. A caller that asked for
+  the operation status in each round and then read from a `SNAPSHOT` source whose lag exceeded its wait
+  never got a read that counted, so the action was never verified (safe, not live). Found in the week 5
+  lab; the week 5 driver stepped around it by not asking once a `STATE` action was confirmed applied.
+  Decision: an operation enters the reference point through its earliest confirmation only (§6.2), and
+  the lab driver asks in every round (`SIMULATED_FAULTS.md` §7, revision 2).
 - **Delivery-signal timing.** C-5 has no time condition: a key-correlated delivery signal observed
   before the latest resend's `intent_at` is credited to that resend. It changes only
   `DeliveryStatus`, never an outcome; week 13.

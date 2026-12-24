@@ -1,4 +1,4 @@
-"""Cross-check the outcome model against the rev 3 tables and invariants."""
+"""Cross-check the outcome model against the rev 4 tables and invariants."""
 
 import re
 from collections.abc import Callable
@@ -19,6 +19,7 @@ from actraforge.domain import (
     AttemptOutcome,
     Attribution,
     Cancellation,
+    DecisionKind,
     DeliveryStatus,
     GoalVerification,
     IdempotencyWindow,
@@ -28,12 +29,18 @@ from actraforge.domain import (
     ResolutionResult,
     RetrySafety,
     WriteHistoryOutcome,
-    attestation_accepted,
     derive_attribution,
     derive_resolution,
     is_terminal,
-    with_attestation,
     write_permitted,
+)
+from actraforge.domain.outcome import (
+    attestation_accepted,
+    with_attestation,
+)
+from actraforge.domain.recovery import (
+    RecoveryContext,
+    decide_after_attempt,
 )
 
 PATH = Path(__file__).resolve().parents[2] / "docs/contracts/OUTCOME_SEMANTICS.md"
@@ -51,6 +58,7 @@ AXIS_DOMAINS = (
     BOOL,
     BOOL,
     BOOL,
+    BOOL,
 )
 COLUMN_DOMAINS: tuple[tuple[StrEnum | bool, ...], ...] = (*AXIS_DOMAINS[4:11], BOOL)
 type AxesInputs = tuple[
@@ -63,6 +71,7 @@ type AxesInputs = tuple[
     Cancellation,
     GoalVerification,
     WriteHistoryOutcome,
+    bool,
     bool,
     bool,
     bool,
@@ -150,6 +159,7 @@ def _valid_axes(
     history: WriteHistoryOutcome,
     unresolved: bool,
     conflicting: bool,
+    settled: bool,
     budget: bool,
 ) -> bool:
     unsent = history is WriteHistoryOutcome.NO_WRITE_DISPATCHED
@@ -191,6 +201,7 @@ def _valid_axes(
                 Cancellation.BEFORE_DISPATCH if unsent else Cancellation.AFTER_POSSIBLE_DISPATCH,
             ),
             budget if unsent else (not budget or retry is not RetrySafety.NEVER_RETRY),  # V-18
+            not settled or not unsent,  # V-22
         )
     )
 
@@ -206,6 +217,7 @@ def _expected_write(axes: ActionAxes) -> bool:
             axes.history is WriteHistoryOutcome.UNKNOWN
             and axes.retry_safety is RetrySafety.IDEMPOTENT_WITH_KEY
             and axes.idempotency_window is IdempotencyWindow.OPEN
+            and not axes.latest_operation_settled
         )
     )
     return all(
@@ -247,7 +259,7 @@ def _assert_attestation(axes: ActionAxes, terminal: bool, attribution: Attributi
         assert not write_permitted(recorded)
 
 
-def test_v10_to_v21_and_resolution_table_over_all_axes() -> None:
+def test_v10_to_v22_and_resolution_table_over_all_axes() -> None:
     """Check §8 verification, resolution, cancellation, attribution and attestation invariants."""
     source = PATH.read_text(encoding="utf-8")
     rows = _parse_resolution_rows(source)
@@ -261,13 +273,12 @@ def test_v10_to_v21_and_resolution_table_over_all_axes() -> None:
         inputs = cast(AxesInputs, combination)
         total += 1
         if not _valid_axes(*inputs):
-            with pytest.raises(OutcomeRuleError, match=r"V-1[0-8]"):
+            with pytest.raises(OutcomeRuleError, match=r"V-(?:1[0-8]|22)"):
                 ActionAxes(*inputs)
             continue
         valid += 1
         axes = ActionAxes(*inputs)
         permitted = write_permitted(axes)
-        assert permitted is _expected_write(axes)
         columns = (*inputs[4:11], permitted)
         number, expected = next(
             (number, resolution)
@@ -284,6 +295,20 @@ def test_v10_to_v21_and_resolution_table_over_all_axes() -> None:
         attribution = derive_attribution(axes.verification, axes.history)
         _assert_attestation(axes, terminal, attribution)
         unsent = axes.history is WriteHistoryOutcome.NO_WRITE_DISPATCHED
+        if not unsent:
+            recovery = decide_after_attempt(
+                RecoveryContext(axes.history, axes.retry_safety, axes.idempotency_window)
+            )
+            same_key_retry = recovery.kind is DecisionKind.RETRY_SAME_OPERATION_KEY
+            flipped = replace(axes, latest_operation_settled=not axes.latest_operation_settled)
+            assert not (permitted and axes.latest_operation_settled and same_key_retry), (
+                "§8: a settled operation cannot be resent"
+            )
+            assert write_permitted(flipped) is permitted or same_key_retry, (
+                "§8: only same-key resend permission can change"
+            )
+            assert derive_resolution(flipped) == actual, "§8: settlement cannot change resolution"
+        assert permitted is _expected_write(axes)
         assert resolution is not ActionResolution.VERIFIED or (
             not axes.has_unresolved_attempt
             and not unsent
@@ -306,7 +331,7 @@ def test_v10_to_v21_and_resolution_table_over_all_axes() -> None:
         ):
             assert not permitted
             assert derive_resolution(replace(axes, cancellation=Cancellation.NONE)) == actual
-    assert (total, valid) == (258_048, 21_168)
+    assert (total, valid) == (516_096, 41_328)
     assert reached == {row for row, _, _ in rows}
 
 
@@ -364,21 +389,31 @@ def test_a1_through_a4_over_all_assessment_combinations() -> None:
     assert (total, valid) == (128, 23)
 
 
+UNSENT_AXES = ActionAxes(
+    action_kind=ActionKind.STATE,
+    retry_safety=RetrySafety.RECONCILE_FIRST,
+    idempotency_window=IdempotencyWindow.NOT_APPLICABLE,
+    goal_verifiable=True,
+    attestation=OperatorAttestation.NONE,
+    rejection=PreDispatchRejection.NONE,
+    cancellation=Cancellation.NONE,
+    verification=GoalVerification.NOT_CHECKED,
+    history=WriteHistoryOutcome.NO_WRITE_DISPATCHED,
+    has_unresolved_attempt=False,
+    has_conflicting_attempt=False,
+    latest_operation_settled=False,
+    budget_remaining=True,
+)
+
+
+def test_v22_settled_operation_requires_a_dispatch() -> None:
+    """V-22 rejects the settled flag as the only invalid input."""
+    with pytest.raises(OutcomeRuleError, match=r"V-22"):
+        replace(UNSENT_AXES, latest_operation_settled=True)
+
+
 def test_outcome_dataclasses_are_type_strict() -> None:
-    axes = ActionAxes(
-        ActionKind.STATE,
-        RetrySafety.RECONCILE_FIRST,
-        IdempotencyWindow.NOT_APPLICABLE,
-        True,
-        OperatorAttestation.NONE,
-        PreDispatchRejection.NONE,
-        Cancellation.NONE,
-        GoalVerification.NOT_CHECKED,
-        WriteHistoryOutcome.NO_WRITE_DISPATCHED,
-        False,
-        False,
-        True,
-    )
+    axes = UNSENT_AXES
     assessment = AttemptAssessment(
         DeliveryStatus.NOT_SENT, AttemptOutcome.NOT_DISPATCHED, AssessmentBasis.DISPATCH_GUARD
     )

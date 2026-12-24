@@ -61,7 +61,7 @@ class _Transport:
 
 def _adapter(
     body: bytes | None, *, bare: bool = False, peer: str = "lab.device"
-) -> tuple[DeviceAdapter, _Transport]:
+) -> tuple[DeviceAdapter[ManualClock], _Transport]:
     exchange = TimedOut(10, 2010) if body is None else Delivered(body, 10, 50, peer)
     transport = _Transport(exchange)
     return DeviceAdapter(

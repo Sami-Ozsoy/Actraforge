@@ -71,6 +71,11 @@ class SimulatedWorld:
         """Report whether a write consumed a false success fault."""
         return self.transport._false_success_used
 
+    @property
+    def clock_offset_ms(self) -> int:
+        """Report the target clock offset for truth checks."""
+        return self.target._clock_offset_ms
+
     def schedule_offline(self, device_id: str, start: int, end: int) -> None:
         """Take a device offline for the specified interval."""
         self.target._schedule_offline(device_id, start, end)

@@ -1,0 +1,14 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!alembic.ini
+!docker/
+!docker/runtime.Dockerfile
+!src/
+!src/**
+!lab/
+!lab/**
+**/__pycache__
+**/*.py[cod]
+**/.env*
