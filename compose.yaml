@@ -1,0 +1,106 @@
+x-runtime-build: &runtime-build
+  context: .
+  dockerfile: docker/runtime.Dockerfile
+
+x-runtime-env: &runtime-env
+  ACTRAFORGE_DSN: postgresql+psycopg://actraforge:actraforge@postgres:5432/actraforge
+  TEMPORAL_ADDRESS: temporal:7233
+  ACTRAFORGE_DEFINITIONS_FILE: /app/lab/runtime/definitions.json
+  ACTRAFORGE_TARGET_TENANT: ${ACTRAFORGE_TARGET_TENANT:?Set ACTRAFORGE_TARGET_TENANT}
+
+services:
+  postgres:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: actraforge
+      POSTGRES_USER: actraforge
+      POSTGRES_PASSWORD: actraforge
+    networks: [runtime]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "actraforge", "-d", "actraforge"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  temporal:
+    image: temporalio/temporal:1.11.0
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--headless"]
+    networks: [runtime]
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: *runtime-build
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      ACTRAFORGE_DSN: postgresql+psycopg://actraforge:actraforge@postgres:5432/actraforge
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [runtime]
+
+  api:
+    build: *runtime-build
+    command: ["uvicorn", "actraforge.interfaces.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *runtime-env
+      # The runtime image copies the development-only auth file from lab/runtime.
+      ACTRAFORGE_AUTH_FILE: /app/lab/runtime/auth.example.json
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${ACTRAFORGE_API_PORT:-18000}:8000"
+    networks: [agent, runtime]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build: *runtime-build
+    command: ["python", "-m", "lab.runtime.worker"]
+    environment:
+      <<: *runtime-env
+      ACTRAFORGE_TARGET_URL: http://simulator:8081
+      ACTRAFORGE_TARGET_CREDENTIAL: ${ACTRAFORGE_TARGET_CREDENTIAL:?Set ACTRAFORGE_TARGET_CREDENTIAL}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_healthy
+      simulator:
+        condition: service_healthy
+    networks: [runtime, target]
+
+  simulator:
+    build: *runtime-build
+    command: ["python", "-m", "lab.server"]
+    environment:
+      ACTRAFORGE_SIMULATOR_HOST: "0.0.0.0"
+      ACTRAFORGE_WIRE_PORT: "8081"
+      ACTRAFORGE_CONTROL_PORT: "8082"
+      ACTRAFORGE_CONTROL_SECRET: ${ACTRAFORGE_CONTROL_SECRET:?Set ACTRAFORGE_CONTROL_SECRET}
+    networks: [target]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; [socket.create_connection(('127.0.0.1', port), timeout=1).close() for port in (8081, 8082)]"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+networks:
+  agent:
+    internal: true
+  runtime:
+  target:
+
+volumes:
+  postgres-data:

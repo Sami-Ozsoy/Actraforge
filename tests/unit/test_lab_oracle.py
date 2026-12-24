@@ -29,6 +29,7 @@ from lab.scenarios.definitions import (
     FULL_REBOOT,
     FULL_UPDATE,
 )
+from lab.simulator.clock import ManualClock
 from lab.simulator.target import TargetDefect
 from lab.simulator.transport import WriteFault
 from lab.simulator.truth import TruthEntry, TruthKind
@@ -193,7 +194,7 @@ def test_oracle_rejects_timeout_falsely_reported_as_trusted_applied(
     original_write = DeviceAdapter.write
 
     def false_success(
-        self: DeviceAdapter,
+        self: DeviceAdapter[ManualClock],
         definition: ActionDefinition,
         resource: ResourceKey,
         payload: CanonicalValue,

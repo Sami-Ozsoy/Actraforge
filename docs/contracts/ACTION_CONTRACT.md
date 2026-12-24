@@ -347,7 +347,9 @@ have an unresolved attempt. At runtime time `now` it is:
 - `NOT_APPLICABLE` iff the profile has no `dedup_window_ms`.
 
 `intent_at` is a PostgreSQL clock reading (`clock_timestamp()`) taken inside the pre-dispatch
-transaction after its checks and recorded in the dispatch intent (EVIDENCE_MODEL §6.2). It is no
+transaction and recorded in the dispatch intent (EVIDENCE_MODEL §6.2). Checks of that transaction
+may run after the reading, provided what they check stays locked until commit (revision note
+2026-12-23, ADR 0007 §4): an earlier reading only moves the send deadline earlier. It is no
 later than the commit and the send. `max_dispatch_latency_ms` bounds the time from `intent_at` to
 the arrival of the send at the target. It has two parts: the worker does not start a send later
 than `intent_at + max_dispatch_latency_ms − max_transit_ms` by runtime time and records the send as

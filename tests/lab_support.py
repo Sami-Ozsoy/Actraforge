@@ -1,6 +1,10 @@
 """Independent scenario setup and truth assertions for lab tests."""
 
-from dataclasses import replace
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from itertools import count
 
@@ -23,6 +27,7 @@ from lab.simulator.target import (
     FULL_FEATURES,
     QUEUE_FEATURES,
     DeviceConfig,
+    DeviceFeatures,
     DeviceState,
     TargetDefect,
 )
@@ -33,6 +38,50 @@ from lab.simulator.world import SimulatedWorld
 TENANT = "tenant-1"
 CREDENTIAL = "credential-1"
 DEVICE = "dev-1"
+
+
+@dataclass(frozen=True, slots=True)
+class TruthView:
+    """Capture the simulator facts the oracle needs without holding the world."""
+
+    truth: tuple[TruthEntry, ...]
+    devices: tuple[DeviceState, ...]
+    features: DeviceFeatures
+    defects: tuple[TargetDefect, ...]
+    false_success_used: bool
+    clock_offset_ms: int
+    trace: str
+
+    @classmethod
+    def from_world(cls, world: SimulatedWorld, device_ids: Iterable[str] = (DEVICE,)) -> TruthView:
+        """Snapshot a live world at its current time after any due events."""
+        return cls(
+            truth=world.truth.snapshot(),
+            devices=tuple(world.target.real_state(device_id) for device_id in device_ids),
+            features=world.features,
+            defects=tuple(sorted(world.defects)),
+            false_success_used=world.false_success_used,
+            clock_offset_ms=world.clock_offset_ms,
+            trace=world.trace().decode("utf-8"),
+        )
+
+    @classmethod
+    def from_json(cls, body: bytes | str) -> TruthView:
+        """Decode the control port's snapshot into the simulator's independent types."""
+        data = json.loads(body)
+        for entry in data["truth"]:
+            entry["kind"] = TruthKind(entry["kind"])
+        for device in data["devices"]:
+            device["config"] = DeviceConfig(**device["config"])
+        return cls(
+            truth=tuple(TruthEntry(**entry) for entry in data["truth"]),
+            devices=tuple(DeviceState(**device) for device in data["devices"]),
+            features=DeviceFeatures(**data["features"]),
+            defects=tuple(TargetDefect(defect) for defect in data["defects"]),
+            false_success_used=data["false_success_used"],
+            clock_offset_ms=data["clock_offset_ms"],
+            trace=data["trace"],
+        )
 
 
 class Scenario(StrEnum):
@@ -147,23 +196,43 @@ def assert_truth(
     *,
     partial: bool = False,
 ) -> None:
-    """Check §9 at the end, or its prefix invariants midway through a run."""
+    """Check a live lab run through the same oracle as a control port snapshot."""
     if not partial:
         world.drain()
-    trace = world.truth.snapshot()
-    sends = [entry for entry in trace if entry.kind is TruthKind.WRITE_SENT]
-    effects = [entry for entry in trace if entry.kind is TruthKind.EFFECT_APPLIED]
+    assert_truth_view(TruthView.from_world(world), definition, result, requested, partial=partial)
+
+
+def assert_truth_view(
+    view: TruthView,
+    definition: ActionDefinition,
+    result: DriverResult,
+    requested: DeviceConfig | None,
+    *,
+    partial: bool = False,
+    tenant_id: str = TENANT,
+    device_id: str = DEVICE,
+    skip_wire_alignment: bool = False,
+) -> None:
+    """Check §9 against the final truth or its prefix during a run."""
+    sends = [entry for entry in view.truth if entry.kind is TruthKind.WRITE_SENT]
+    effects = [entry for entry in view.truth if entry.kind is TruthKind.EFFECT_APPLIED]
     assert len({effect.write_number for effect in effects}) <= 1, (
         "O-1: duplicate effects from different writes"
     )
     state_action = definition.action_kind is ActionKind.STATE
     if not partial:
-        _assert_effects(world, effects, trace, state_action)
+        _assert_effects(view, effects, state_action, tenant_id, device_id)
     sending = [attempt for attempt in result.state.attempts if attempt.send is SendState.SENDING]
-    assert len(sends) == len(sending), "O-3: wire sends disagree with SENDING attempts"
-    assert len(sends) <= definition.attempt_budget, "O-3: wire sends exceed the attempt budget"
+    if skip_wire_alignment:
+        # The runtime can cross the send cutoff after SENDING commits, before connecting.
+        assert not sends
+        assert all(attempt.assessment.outcome is AttemptOutcome.UNKNOWN for attempt in sending)
+    else:
+        assert len(sends) == len(sending), "O-3: wire sends disagree with SENDING attempts"
+        assert len(sends) <= definition.attempt_budget, "O-3: wire sends exceed the attempt budget"
     by_write_number = {
-        sent.write_number: attempt for sent, attempt in zip(sends, sending, strict=True)
+        sent.write_number: attempt
+        for sent, attempt in zip(sends, sending, strict=not skip_wire_alignment)
     }
     own_effects = {
         effect.write_number: effect.operation_key
@@ -188,13 +257,20 @@ def assert_truth(
 
     if not partial:
         _assert_goal(
-            world, result, requested, state_action, bool(sends), bool(effects), bool(own_effects)
+            view,
+            result,
+            requested,
+            state_action,
+            bool(sends),
+            bool(effects),
+            bool(own_effects),
+            device_id,
         )
     declared_skew = PROFILES[definition.target_profile.profile_id].max_clock_skew_ms
     if (
-        not world.defects
-        and not world.false_success_used
-        and abs(world.clock_offset_ms) <= declared_skew
+        not view.defects
+        and not view.false_success_used
+        and abs(view.clock_offset_ms) <= declared_skew
     ):
         assert result.resolution is not ActionResolution.DISPUTED, "O-10: disputed resolution"
         assert all(
@@ -204,18 +280,19 @@ def assert_truth(
 
 
 def _assert_goal(
-    world: SimulatedWorld,
+    view: TruthView,
     result: DriverResult,
     requested: DeviceConfig | None,
     state_action: bool,
     sent: bool,
     applied: bool,
     own_effect: bool,
+    device_id: str,
 ) -> None:
+    actual = next((device.config for device in view.devices if device.device_id == device_id), None)
     if result.resolution is ActionResolution.VERIFIED and state_action:
-        assert world.target.real_state(DEVICE).config == requested, (
-            "O-6: verified configuration differs"
-        )
+        assert actual is not None, "O-6: requested device absent from truth"
+        assert actual == requested, "O-6: verified configuration differs"
     if (
         result.attribution is Attribution.ATTRIBUTED
         or (result.resolution is ActionResolution.VERIFIED and not state_action)
@@ -228,29 +305,31 @@ def _assert_goal(
     if result.resolution is ActionResolution.NOT_APPLIED:
         assert not applied, "O-8: NOT_APPLIED despite an actual effect"
     if result.resolution is ActionResolution.APPLIED_GOAL_NOT_MET and state_action:
-        assert world.target.real_state(DEVICE).config != requested, (
+        assert actual is not None, "O-9: requested device absent from truth"
+        assert actual != requested, (
             "O-9: APPLIED_GOAL_NOT_MET but the device has the requested configuration"
         )
 
 
 def _assert_effects(
-    world: SimulatedWorld,
+    view: TruthView,
     effects: list[TruthEntry],
-    trace: tuple[TruthEntry, ...],
     state_action: bool,
+    tenant_id: str,
+    device_id: str,
 ) -> None:
     if len(effects) > 1:
         assert any(
             entry.kind is TruthKind.REQUEST_DUPLICATED
             and entry.write_number == effects[0].write_number
-            for entry in trace
+            for entry in view.truth
         ), "O-2: multiple effects without a duplicated request"
         assert (
-            world.features.dedup_window_ms is None or TargetDefect.DEDUP_IGNORED in world.defects
+            view.features.dedup_window_ms is None or TargetDefect.DEDUP_IGNORED in view.defects
         ), "O-2: multiple effects despite working deduplication"
     effect_type = "device.config_updated" if state_action else "device.rebooted"
     for effect in effects:
-        assert (effect.tenant_id, effect.device_id) == (TENANT, DEVICE), (
+        assert (effect.tenant_id, effect.device_id) == (tenant_id, device_id), (
             "O-2: effect on wrong device"
         )
         assert effect.detail == effect_type, "O-2: wrong effect type"

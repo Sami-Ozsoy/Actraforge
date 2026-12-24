@@ -1,6 +1,16 @@
 """Manual runtime time shared by the caller and target."""
 
 from dataclasses import dataclass
+from typing import Protocol
+
+
+class Clock(Protocol):
+    """Expose runtime time in integer milliseconds."""
+
+    @property
+    def now(self) -> int:
+        """Return the current runtime time."""
+        ...
 
 
 @dataclass(slots=True)

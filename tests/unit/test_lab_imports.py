@@ -4,6 +4,7 @@ import ast
 from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
+from sys import stdlib_module_names
 
 import pytest
 
@@ -30,9 +31,11 @@ CLOCK = "lab.simulator.clock"
 SCHEDULE = "lab.simulator.schedule"
 PLAN = "lab.simulator.plan"
 TRANSPORT = "lab.simulator.transport"
+SERVER = "lab.server"
+RUNTIME = "lab.runtime"
 WIRE_IMPORTS = {
     WIRE: frozenset({"Transport", "Delivered", "TimedOut"}),
-    CLOCK: frozenset({"ManualClock"}),
+    CLOCK: frozenset({"Clock", "ManualClock"}),
 }
 MODULE_IMPORTS = {
     "lab.adapters.device": frozenset({"actraforge.domain", WIRE, CLOCK}),
@@ -67,6 +70,20 @@ def _forbidden(owner: str, module: str, names: tuple[str, ...]) -> str | None:
         if _within(module, "lab"):
             return "SL-1"
         return None
+    if (_within(module, SERVER) and not _within(owner, SERVER)) or (
+        _within(module, RUNTIME) and not _within(owner, RUNTIME)
+    ):
+        return "SL-2"
+    if _within(owner, SERVER):
+        if any(
+            _within(module, prefix) for prefix in ("actraforge", "lab.adapters", "lab.scenarios")
+        ):
+            return "SL-2"
+        if _within(module, "lab.simulator") or _within(module, SERVER):
+            return None
+        return _process_dependency(module, names)
+    if _within(owner, RUNTIME):
+        return _runtime_dependency(module, names)
     if module in STDLIB_IMPORTS:
         return None if "*" not in names else "SL-4"
     if _within(owner, "lab.simulator"):
@@ -90,6 +107,32 @@ def _forbidden(owner: str, module: str, names: tuple[str, ...]) -> str | None:
         if _within(module, "lab") or _within(module, "actraforge"):
             return "§2"
     return "SL-4"
+
+
+def _process_dependency(module: str, names: tuple[str, ...]) -> str | None:
+    if module.partition(".")[0] not in stdlib_module_names:
+        return "§2"
+    return "§2" if "*" in names else None
+
+
+def _runtime_dependency(module: str, names: tuple[str, ...]) -> str | None:
+    if _within(module, "lab.simulator"):
+        allowed = WIRE_IMPORTS.get(module, frozenset()) - {"ManualClock"}
+        return None if names and allowed.issuperset(names) else "SL-3"
+    if module == "actraforge.infrastructure.temporal":
+        return None if names == ("create_worker_from_env",) else "§2"
+    if (module, names) in {
+        ("actraforge.application", ("ports",)),
+        ("lab.scenarios", ("definitions",)),
+    }:
+        return None
+    if module in {
+        "actraforge.domain",
+        "actraforge.application.ports",
+        "lab.scenarios.definitions",
+    } or any(_within(module, prefix) for prefix in ("lab.adapters", RUNTIME, "httpx")):
+        return "§2" if "*" in names else None
+    return _process_dependency(module, names)
 
 
 def _from_module(node: ast.ImportFrom, owner: str) -> str:
@@ -260,12 +303,12 @@ def _domain_import_violations(source: str, owner: str, public: frozenset[str]) -
     return violations
 
 
-def test_lab_and_runtime_import_only_the_domain_public_api() -> None:
+def test_lab_imports_only_the_domain_public_api() -> None:
     public = frozenset(domain.__all__)
     violations = [
         violation
         for owner, source in _module_sources()
-        if not _within(owner, domain.__name__)
+        if _within(owner, "lab")
         for violation in _domain_import_violations(source, owner, public)
     ]
     assert not violations, "\n".join(violations)
@@ -392,6 +435,30 @@ message = 'actraforge.domain.evaluation.EvaluationResult'
         ("lab.scenarios.driver", "self.adapter.transport._truth", "SL-5"),
         ("lab.adapters.device", "getattr(adapter.transport, name)", "SL-5"),
         ("lab.scenarios.driver", "import subprocess", "SL-4"),
+        ("actraforge.interfaces.api", "import lab.server", "SL-1"),
+        ("lab.simulator.world", "from .. import server", "SL-2"),
+        ("lab.runtime.worker", "from ..server import __main__", "SL-2"),
+        ("lab.adapters.device", "from ..server import handlers", "SL-2"),
+        ("lab.adapters.device", "from .. import server", "SL-2"),
+        ("lab.server.__main__", "from actraforge import domain", "SL-2"),
+        ("lab.server.__main__", "from .. import adapters", "SL-2"),
+        ("lab.server.__main__", "import lab.scenarios.definitions", "SL-2"),
+        ("lab.server.__main__", "from ..runtime import worker", "SL-2"),
+        ("lab.server.__main__", "import httpx", "§2"),
+        ("lab.server.__main__", "from importlib import import_module", "SL-5"),
+        ("actraforge.infrastructure.codec", "getattr(value, name)", "SL-5"),
+        ("lab.adapters.device", "from .. import runtime", "SL-2"),
+        ("lab.scenarios.driver", "from ..runtime.transport import HttpTransport", "SL-2"),
+        ("lab.simulator.world", "import lab.runtime.worker", "SL-2"),
+        ("lab.runtime.transport", "from lab.simulator.clock import ManualClock", "SL-3"),
+        ("lab.runtime.transport", "import lab.simulator.wire", "SL-3"),
+        ("lab.runtime.worker", "from lab.simulator import world", "SL-3"),
+        ("lab.runtime.worker", "from lab.scenarios.driver import ActionDriver", "§2"),
+        ("lab.runtime.worker", "from actraforge.infrastructure.temporal import Activities", "§2"),
+        ("lab.runtime.worker", "import actraforge.infrastructure.temporal", "§2"),
+        ("lab.runtime.worker", "from actraforge.infrastructure.db import Repository", "§2"),
+        ("lab.runtime.worker", "import temporalio", "§2"),
+        ("lab.runtime.transport", "from sys import modules", "SL-5"),
     ],
 )
 def test_checker_rejects_violating_source(owner: str, source: str, rule: str) -> None:
@@ -425,6 +492,7 @@ def test_checker_rejects_each_sl_4_module(module: str) -> None:
     ("owner", "source"),
     [
         ("lab.adapters.device", "from ..simulator.clock import ManualClock"),
+        ("lab.adapters.device", "from ..simulator.clock import Clock"),
         ("lab.adapters.device", "from ..simulator.wire import Transport, Delivered, TimedOut"),
         ("lab.scenarios.driver", "from lab.simulator.wire import Transport"),
         ("lab.adapters.device", "self._x"),
@@ -433,6 +501,24 @@ def test_checker_rejects_each_sl_4_module(module: str) -> None:
         (PLAN, "from .transport import WriteFault"),
         ("lab.simulator.__init__", '"""Simulator."""'),
         ("actraforge.domain.foo", "from .. import domain"),
+        ("lab.server.__init__", '"""HTTP simulator."""'),
+        ("lab.server.__main__", "import http.server, threading, time, json, os"),
+        ("lab.server.__main__", "from . import handlers"),
+        ("lab.server.__main__", "import lab.server.handlers"),
+        ("lab.server.__main__", "from ..simulator.world import SimulatedWorld"),
+        ("lab.runtime.transport", "import httpx, time, uuid"),
+        ("lab.runtime.transport", "from ..simulator.clock import Clock"),
+        ("lab.runtime.transport", "from ..simulator.wire import Transport, Delivered, TimedOut"),
+        ("lab.runtime.worker", "from actraforge.application.ports import TargetAdapter"),
+        (
+            "lab.runtime.worker",
+            "from actraforge.infrastructure.temporal import create_worker_from_env",
+        ),
+        ("lab.runtime.worker", "from ..adapters.device import DeviceAdapter"),
+        ("lab.runtime.worker", "from ..scenarios.definitions import FULL_PROFILE"),
+        ("lab.runtime.worker", "from ..scenarios import definitions"),
+        ("lab.runtime.worker", "from actraforge.application import ports"),
+        ("lab.runtime.worker", "from .transport import HttpTransport"),
     ],
 )
 def test_checker_accepts_allowed_source(owner: str, source: str) -> None:

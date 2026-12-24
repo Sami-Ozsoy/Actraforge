@@ -31,3 +31,37 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: HYPOTHESIS_PROFILE=ci uv run pytest
+
+  integration:
+    runs-on: ubuntu-latest
+    env:
+      UV_LOCKED: "1"
+      ACTRAFORGE_POSTGRES_PORT: "5432"
+      ACTRAFORGE_TEMPORAL_PORT: "7233"
+      ACTRAFORGE_WIRE_PORT: "18081"
+      ACTRAFORGE_CONTROL_PORT: "18082"
+      ACTRAFORGE_API_PORT: "18000"
+      ACTRAFORGE_DSN: postgresql+psycopg://actraforge:actraforge@127.0.0.1:5432/actraforge
+      TEMPORAL_ADDRESS: 127.0.0.1:7233
+      ACTRAFORGE_SIMULATOR_WIRE_URL: http://127.0.0.1:18081
+      ACTRAFORGE_SIMULATOR_CONTROL_URL: http://127.0.0.1:18082
+      ACTRAFORGE_API_URL: http://127.0.0.1:18000
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: cp .env.example .env
+      - run: docker compose -f compose.yaml -f compose.test.yaml up -d --build --wait postgres temporal simulator
+      - run: ACTRAFORGE_INTEGRATION=1 uv run pytest tests/integration -m integration
+      - run: docker compose -f compose.yaml -f compose.test.yaml down
+      - run: docker compose up -d --build --wait api worker
+      - run: |
+          set -a
+          source .env
+          set +a
+          ACTRAFORGE_COMPOSE_SMOKE=1 uv run pytest tests/integration/test_compose_smoke.py
+      - if: failure()
+        run: docker compose logs

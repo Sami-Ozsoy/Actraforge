@@ -60,6 +60,7 @@ from actraforge.domain import (
     write_permitted,
 )
 from lab.adapters.device import DeviceAdapter
+from lab.simulator.clock import ManualClock
 
 _MAX_STEPS = 10_000
 _LAB_SEND_ABORT_REFUSALS = tuple(
@@ -82,7 +83,7 @@ class DriverResult:
 class ActionDriver:
     """Drive one action at a time with an injected source of counter values."""
 
-    adapter: DeviceAdapter
+    adapter: DeviceAdapter[ManualClock]
     ids: Iterator[int]
     poll_interval_ms: int = 1000
     max_polls: int = 5
@@ -144,7 +145,7 @@ class ActionRun:
 
     def __init__(
         self,
-        adapter: DeviceAdapter,
+        adapter: DeviceAdapter[ManualClock],
         ids: Iterator[int],
         definition: ActionDefinition,
         payload: CanonicalValue,

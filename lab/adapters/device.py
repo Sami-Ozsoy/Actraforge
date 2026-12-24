@@ -40,7 +40,7 @@ from actraforge.domain import (
     target_request_hash,
     to_canonical,
 )
-from lab.simulator.clock import ManualClock
+from lab.simulator.clock import Clock
 from lab.simulator.wire import Delivered, TimedOut, Transport
 
 _STATUS_ASSERTIONS = {
@@ -50,6 +50,10 @@ _STATUS_ASSERTIONS = {
     "never_executed": EvidenceAssertion.NEVER_EXECUTED,
 }
 _DUPLICATE_MEMBER = object()
+
+
+def _default_evidence_ids() -> Iterator[str]:
+    return (f"evidence-{number}" for number in count(1))
 
 
 def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -93,15 +97,18 @@ def _decode_observation(body: bytes) -> tuple[dict[str, object], int | None]:
 
 
 @dataclass(frozen=True, slots=True)
-class DeviceAdapter:
+class DeviceAdapter[C: Clock]:
     """Interpret device exchanges within one tenant and target profile."""
 
     tenant_id: str
     credential: str
     profile: TargetProfile
     transport: Transport
-    clock: ManualClock
-    _evidence_ids: Iterator[int] = field(default_factory=lambda: count(1), init=False, repr=False)
+    clock: C
+    evidence_ids: Iterator[str] | None = field(default=None, repr=False)
+    _default_ids: Iterator[str] = field(
+        default_factory=_default_evidence_ids, init=False, repr=False
+    )
 
     def _check_resource(self, resource: ResourceKey) -> None:
         if resource.tenant_id != self.tenant_id or resource.resource_kind != "device":
@@ -185,8 +192,9 @@ class DeviceAdapter:
                 reasons.add(AdvisoryReason.CLOCK_INCONSISTENT)
             else:
                 observed = ObservationWindow(earliest, latest)
+        ids = self._default_ids if self.evidence_ids is None else self.evidence_ids
         return EvidenceRecord(
-            evidence_id=f"evidence-{next(self._evidence_ids)}",
+            evidence_id=next(ids),
             source_event_id=None,
             tenant_id=self.tenant_id,
             action_id=action_id,

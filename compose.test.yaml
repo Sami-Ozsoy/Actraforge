@@ -1,0 +1,13 @@
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${ACTRAFORGE_POSTGRES_PORT:-5432}:5432"
+
+  temporal:
+    ports:
+      - "127.0.0.1:${ACTRAFORGE_TEMPORAL_PORT:-7233}:7233"
+
+  simulator:
+    ports:
+      - "127.0.0.1:${ACTRAFORGE_WIRE_PORT:-18081}:8081"
+      - "127.0.0.1:${ACTRAFORGE_CONTROL_PORT:-18082}:8082"
